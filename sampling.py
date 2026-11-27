@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (
     QWidget, QLabel, QLineEdit, QComboBox, QVBoxLayout, QHBoxLayout,
     QScrollArea, QDoubleSpinBox, QSpinBox, QCheckBox, QTabWidget,
     QPushButton, QFileDialog, QMessageBox, QStyle, QStyleOptionSlider,
-    QStylePainter)
+    QStylePainter, QStackedWidget)
 
 import matplotlib.transforms as mtransforms
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -29,7 +29,9 @@ from matplotlib.figure import Figure
 
 from polvista.models import (MODELS, MODELS_BY_NAME, LEGACY_MODELS, get_model_by_name, legacy_dphi_scale,
                              legacy_to_composite)
-from polvista.fitting import multinest_fit, load_previous_run, expand_pars_errs, estimate_alpha, pol_idx, wrap_pm_halfpi
+from polvista.fitting import (multinest_fit, load_previous_run, dynesty_fit, load_previous_dynesty_run,
+                              DYNESTY_DEFAULTS, DYNESTY_SAMPLES_FILE, BACKEND_LABELS,
+                              expand_pars_errs, estimate_alpha, pol_idx, wrap_pm_halfpi)
 from polvista.latex_stuff import latex_pixmap
 from polvista.widgets import ValueLineEdit, NUMBER_RE, SLIDER_STEPS, UNITS, WIDEST_UNIT
 
@@ -69,7 +71,7 @@ QU_FIT_MODEL_MAP = {
 
 
 def warm_up_sampling_imports():
-    """Import pymultinest and corner on a throwaway background thread,
+    """Import pymultinest, dynesty and corner on a throwaway background thread,
     called once from app.main() right after the main window is shown, so
     their surprisingly heavy cold-import cost (pymultinest pulls in
     matplotlib.pyplot's ~100 Artist-subclass registrations; corner pulls in
@@ -82,6 +84,10 @@ def warm_up_sampling_imports():
     def _warm():
         try:
             import pymultinest  # noqa: F401
+        except (ImportError, SystemExit):
+            pass
+        try:
+            import dynesty  # noqa: F401
         except ImportError:
             pass
         try:
@@ -590,9 +596,23 @@ class MultiNestWorker(_KwargsWorker):
         return multinest_fit(progress_callback=self.progress.emit, **self.kwargs)
 
 
+class DynestyWorker(_KwargsWorker):
+    """MultiNestWorker's counterpart for fitting.dynesty_fit(): same signals,
+    same reason for living on a background thread (run_nested() is one
+    blocking call). dynesty is pure Python, so there's no SystemExit-on-
+    missing-library case to catch."""
+    progress = pyqtSignal(int, float, float)     # n_calls, logZ, logZerr
+    finished_ok = pyqtSignal(list, list, dict)    # best_pars, errs, info
+    failed = pyqtSignal(str)
+
+    def _call(self):
+        return dynesty_fit(progress_callback=self.progress.emit, **self.kwargs)
+
+
 class LoadSamplesWorker(_KwargsWorker):
-    """Runs fitting.load_previous_run() in a background thread so the UI
-    stays responsive while it re-reads a completed MultiNest run's output
+    """Runs fitting.load_previous_run() (or, for a dynesty run,
+    load_previous_dynesty_run()) in a background thread so the UI
+    stays responsive while it re-reads a completed run's output
     files and re-clusters them into mode families (load_samples_action) --
     a few seconds' worth of disk I/O and numpy work with no natural
     progress fraction, hence no `progress` signal (unlike MultiNestWorker):
@@ -602,7 +622,12 @@ class LoadSamplesWorker(_KwargsWorker):
     catch_types = (Exception, SystemExit)  # same pymultinest sys.exit(1) risk as MultiNestWorker
 
     def _call(self):
-        return load_previous_run(**self.kwargs)
+        # `backend` picks which sampler's saved output is re-read; the rest
+        # of kwargs is the same for both (see fitting.load_previous_run /
+        # load_previous_dynesty_run).
+        kwargs = dict(self.kwargs)
+        backend = kwargs.pop('backend', 'multinest')
+        return (load_previous_dynesty_run if backend == 'dynesty' else load_previous_run)(**kwargs)
 
 
 def unwrap_x_samples(samples, pars, kinds_pol):
@@ -979,6 +1004,18 @@ class SamplingMixin:
         outdir_row.addWidget(self.sampling_outdir_button)
         sampling_layout.addLayout(outdir_row)
 
+        # One options page per nested-sampling backend (Preferences >
+        # Nested sampling picks which is shown, see apply_sampling_backend);
+        # the output directory, prior bounds and Load samples below are
+        # shared by both.
+        self.sampling_backend_label = QLabel()
+        sampling_layout.addWidget(self.sampling_backend_label)
+        self.sampling_options_stack = QStackedWidget()
+        self.sampling_option_pages = {}
+        mn_page = QWidget()
+        mn_layout = QVBoxLayout(mn_page)
+        mn_layout.setContentsMargins(0, 0, 0, 0)
+
         live_tip = ('Number of live points MultiNest maintains during nested sampling.\n'
                     'More live points resolve the posterior (and multiple modes) more finely \n'
                     'and give a more reliable evidence estimate, at the cost of more \n'
@@ -1009,7 +1046,7 @@ class SamplingMixin:
         self.sampling_n_live.setValue(MODELS[self.model_combo.currentData()].n_live_points)
         self.sampling_n_live.setToolTip(live_tip)
         live_row.addWidget(self.sampling_n_live)
-        sampling_layout.addLayout(live_row)
+        mn_layout.addLayout(live_row)
 
         eff_tip = ('Target acceptance efficiency (0-1) for MultiNest\'s ellipsoidal sampling.\n'
                    'Lower values (~0.2-0.3, the recommended range for a reliable Bayesian evidence)\n '
@@ -1027,7 +1064,7 @@ class SamplingMixin:
         self.sampling_efficiency.setValue(0.2)
         self.sampling_efficiency.setToolTip(eff_tip)
         eff_row.addWidget(self.sampling_efficiency)
-        sampling_layout.addLayout(eff_row)
+        mn_layout.addLayout(eff_row)
 
         tol_tip = ('Stopping criterion: MultiNest halts once its estimate of the\n'
                    'remaining (unsampled) evidence contribution falls below this\n'
@@ -1045,7 +1082,75 @@ class SamplingMixin:
         self.sampling_evidence_tol.setValue(0.5)
         self.sampling_evidence_tol.setToolTip(tol_tip)
         tol_row.addWidget(self.sampling_evidence_tol)
-        sampling_layout.addLayout(tol_row)
+        mn_layout.addLayout(tol_row)
+        mn_layout.addStretch(1)
+        self.sampling_option_pages['multinest'] = mn_page
+
+        # dynesty page: the four hyper-parameters worth exposing (everything
+        # else keeps dynesty's own default -- see fitting.dynesty_fit).
+        dy_page = QWidget()
+        dy_layout = QVBoxLayout(dy_page)
+        dy_layout.setContentsMargins(0, 0, 0, 0)
+        dflt = DYNESTY_DEFAULTS
+
+        def option_row(text, tip, widget):
+            row = QHBoxLayout()
+            label = QLabel(text)
+            label.setToolTip(tip)
+            row.addWidget(label)
+            row.addStretch(1)
+            widget.setToolTip(tip)
+            row.addWidget(widget)
+            dy_layout.addLayout(row)
+
+        self.sampling_nlive_init = QSpinBox()
+        self.sampling_nlive_init.setRange(10, 100000)
+        self.sampling_nlive_init.setValue(dflt['nlive_init'])
+        option_row('Initial live points:',
+                   'Live points of the first (baseline) run, which maps out the\n'
+                   'posterior. More points resolve it, and any separate modes,\n'
+                   'more finely, at proportionally more likelihood evaluations.',
+                   self.sampling_nlive_init)
+
+        self.sampling_nlive_batch = QSpinBox()
+        self.sampling_nlive_batch.setRange(10, 100000)
+        self.sampling_nlive_batch.setValue(dflt['nlive_batch'])
+        option_row('Live points per batch:',
+                   'Live points in each follow-up batch. Batches add samples\n'
+                   'where the posterior or the evidence needs them most. More\n'
+                   'points refine more per batch; fewer give finer-grained control.',
+                   self.sampling_nlive_batch)
+
+        self.sampling_pfrac = QDoubleSpinBox()
+        self.sampling_pfrac.setRange(0.0, 1.0)
+        self.sampling_pfrac.setDecimals(2)
+        self.sampling_pfrac.setSingleStep(0.05)
+        self.sampling_pfrac.setValue(dflt['pfrac'])
+        option_row('Posterior vs. evidence weight:',
+                   'Where follow-up batches put their samples (0-1).\n'
+                   '1 = all on sharpening the parameter posteriors;\n'
+                   '0 = all on the evidence (ln Z).\n'
+                   'Lower it when comparing models, keep it high for\n'
+                   'parameter estimates.',
+                   self.sampling_pfrac)
+
+        self.sampling_dlogz = QDoubleSpinBox()
+        self.sampling_dlogz.setRange(0.001, 10.0)
+        self.sampling_dlogz.setDecimals(3)
+        self.sampling_dlogz.setSingleStep(0.05)
+        self.sampling_dlogz.setValue(dflt['dlogz'])
+        option_row('Stopping tolerance (dlogz):',
+                   'Stopping tolerance of the first run: it ends once the\n'
+                   'evidence still unsampled could change ln Z by less than\n'
+                   'this. Smaller = longer run, tighter evidence. (Follow-up\n'
+                   "batches stop on dynesty's own rule.)",
+                   self.sampling_dlogz)
+        dy_layout.addStretch(1)
+        self.sampling_option_pages['dynesty'] = dy_page
+
+        for name in ('dynesty', 'multinest'):
+            self.sampling_options_stack.addWidget(self.sampling_option_pages[name])
+        sampling_layout.addWidget(self.sampling_options_stack)
 
         # Prior-bounds sliders -- one row per parameter *kind* (see
         # rebuild_sampling_bounds): two-component models share a single
@@ -1085,6 +1190,20 @@ class SamplingMixin:
         # need any data currently loaded) -- only Fit! is gated on loaded
         # data, via the shared self.fit_button (see MainWindow.load_data_action
         # / clear_data), same as the Visualization tab's own fit.
+        self.apply_sampling_backend()
+
+    def apply_sampling_backend(self):
+        """Show the Sampling tab's options page for `self.sampling_backend`
+        (see MainWindow.set_sampling_backend) and retitle the header and the
+        Load samples tooltip to match."""
+        name = self.sampling_backend
+        label = BACKEND_LABELS[name]
+        self.sampling_options_stack.setCurrentWidget(self.sampling_option_pages[name])
+        self.sampling_backend_label.setText(f'<b>Nested sampling: {label}</b>')
+        self.sampling_load_button.setToolTip(
+            f"Load a previous run's output (dynesty or MultiNest, detected from\n"
+            'the folder), re-cluster its modes, and show the winning family\n'
+            '(parameters, posterior overlay, corner plot) -- same as a fresh Fit! run.')
 
     def choose_sampling_outdir(self):
         directory = QFileDialog.getExistingDirectory(
@@ -1188,22 +1307,25 @@ class SamplingMixin:
         # registered bounds.
         return SamplingBoundsRow(kind, param.latex, UNITS['scale'], (lo, hi), (lo, hi))
 
-    def run_multinest_fit(self):
-        """Bayesian (MultiNest) fit for the Sampling tab's Fit! button.
+    def run_sampling_fit(self):
+        """Bayesian (dynesty or MultiNest, per Preferences > Nested
+        sampling -- `self.sampling_backend`) fit for the Sampling tab's Fit!
+        button.
 
         First runs the ordinary least-squares pre-fit (fit_spectrum_lsq)
         -- this fits alpha/epsilon (which QU-only data can't otherwise
         constrain) and pushes an immediate baseline result to the sliders
         and Results box, so both are already meaningful (and saveable)
-        before the -- typically much slower -- MultiNest run even starts.
+        before the -- typically much slower -- nested-sampling run even starts.
 
-        MultiNest itself then always samples every p/X/phi/dphi/scale-kind
+        The sampler itself then always samples every p/X/phi/dphi/scale-kind
         parameter of the model (never alpha/epsilon, and regardless of any
         individual slider's own 'fixed' checkbox -- see
         fitting.multinest_fit's docstring), using the Sampling tab's own
         prior bounds (self.sampling_bounds_rows / sampling_log_checkbox)
-        and settings (# live points, evidence tolerance, output dir), run
-        in a background MultiNestWorker thread so the UI stays responsive.
+        and the active backend's own settings (see build_sampling_tab) and
+        output dir, run in a background MultiNestWorker/DynestyWorker
+        thread so the UI stays responsive.
         On completion (on_mn_finished) it runs the same mode-family
         clustering qu_fit.py does to pick the best solution family, and
         pushes that family's parameters into the sliders -- and so the
@@ -1237,9 +1359,11 @@ class SamplingMixin:
             else:
                 kind_bounds[kind] = (lo, hi)
 
-        basename = os.path.join(outdir, func.__name__, 'mn_')
+        backend = self.sampling_backend
+        prefix = 'dy_' if backend == 'dynesty' else 'mn_'
+        basename = os.path.join(outdir, func.__name__, prefix)
 
-        # Sidecar saved alongside MultiNest's own output files -- lets Load
+        # Sidecar saved alongside the sampler's own output files -- lets Load
         # samples (load_samples_action) later reconstruct this exact run
         # (model, the alpha/epsilon values held fixed, and the q/u data it
         # was fit against) without needing that data to still be loaded.
@@ -1250,25 +1374,37 @@ class SamplingMixin:
                   spectral_val=np.array(list(spectral_pars.values())),
                   wl=wl, q=q, q_err=q_err, u=u, u_err=u_err)
 
-        self._set_sampling_busy(True, 'Starting MultiNest...')
+        self._set_sampling_busy(True, f'Starting {BACKEND_LABELS[backend]}...')
 
         self.mn_model = func
-        self.mn_worker = MultiNestWorker(dict(
-            wl=wl, q=q, q_err=q_err, u=u, u_err=u_err, model=func,
-            spectral_pars=spectral_pars, kind_bounds=kind_bounds,
-            outputfiles_basename=basename,
-            n_live_points=self.sampling_n_live.value(),
-            sampling_efficiency=self.sampling_efficiency.value(),
-            evidence_tolerance=self.sampling_evidence_tol.value(),
-        ))
+        self.mn_backend = backend
+        common = dict(wl=wl, q=q, q_err=q_err, u=u, u_err=u_err, model=func,
+                      spectral_pars=spectral_pars, kind_bounds=kind_bounds,
+                      outputfiles_basename=basename)
+        if backend == 'dynesty':
+            self.mn_worker = DynestyWorker(dict(
+                common,
+                nlive_init=self.sampling_nlive_init.value(),
+                nlive_batch=self.sampling_nlive_batch.value(),
+                pfrac=self.sampling_pfrac.value(),
+                dlogz=self.sampling_dlogz.value(),
+            ))
+        else:
+            self.mn_worker = MultiNestWorker(dict(
+                common,
+                n_live_points=self.sampling_n_live.value(),
+                sampling_efficiency=self.sampling_efficiency.value(),
+                evidence_tolerance=self.sampling_evidence_tol.value(),
+            ))
         self.mn_worker.progress.connect(self.on_mn_progress)
         self.mn_worker.finished_ok.connect(self.on_mn_finished)
         self.mn_worker.failed.connect(self.on_mn_failed)
         self.mn_worker.start()
 
     def on_mn_progress(self, n_samples, logZ, logZerr):
+        what = 'likelihood calls' if self.mn_backend == 'dynesty' else 'samples evaluated'
         self.sampling_progress_label.setText(
-            f'{n_samples} samples evaluated -- ln Z = {logZ:.4g} ± {logZerr:.2g}')
+            f'{n_samples} {what} -- ln Z = {logZ:.4g} ± {logZerr:.2g}')
 
     def on_mn_finished(self, best_pars, errs, info):
         self._set_sampling_busy(False)
@@ -1280,7 +1416,7 @@ class SamplingMixin:
 
     def on_mn_failed(self, msg):
         self._set_sampling_busy(False)
-        QMessageBox.warning(self, 'Sampling', f'MultiNest fit failed:\n{msg}')
+        QMessageBox.warning(self, 'Sampling', f'{BACKEND_LABELS[self.mn_backend]} fit failed:\n{msg}')
         self.mn_worker = None
 
     def _format_fit_stats_block(self, chi2, dof, chi2_red, loglike, aic, aicc, bic, evidence_lnZ):
@@ -1666,13 +1802,27 @@ class SamplingMixin:
         # attribute pointing at an already-deleted C/C++ QComboBox.
         self.corner_family_combo = None
 
-    def _resolve_samples_directory(self, directory):
+    def _run_in_directory(self, directory):
+        """(backend, prefix) of the nested-sampling run saved in `directory`:
+        a dynesty run leaves 'dy_dynesty_samples.npz', a MultiNest one 'mn_*'
+        files. A folder holding both (the same model fit with each) goes to
+        the currently selected backend; anything else -- including a plain
+        qu_fit.py run, see _load_qu_fit_samples -- is MultiNest's."""
+        has_dy = os.path.exists(os.path.join(directory, 'dy_' + DYNESTY_SAMPLES_FILE))
+        has_mn = os.path.exists(os.path.join(directory, 'mn_post_separate.dat'))
+        if has_dy and (not has_mn or self.sampling_backend == 'dynesty'):
+            return 'dynesty', 'dy_'
+        return 'multinest', 'mn_'
+
+    def _resolve_samples_directory(self, directory, prefix='mn_'):
         """The metadata-reading half of load_samples_action, shared with the
         Comparison tab's Load samples (load_curve_samples_action): returns
         (model, spectral_pars, wl, q, q_err, u, u_err, sampled_idx,
         overrides) for a MultiNest output `directory`, or None (after
-        warning the user) if it can't be read."""
-        meta_path = os.path.join(directory, 'mn_polvista_meta.npz')
+        warning the user) if it can't be read. `prefix` is the run's own
+        output prefix ('mn_' or 'dy_', see _run_in_directory), which names
+        its sidecar."""
+        meta_path = os.path.join(directory, prefix + 'polvista_meta.npz')
         sampled_idx, overrides = None, {}
         if os.path.exists(meta_path):
             try:
@@ -1709,7 +1859,7 @@ class SamplingMixin:
         see apply_posterior_result).
 
         The chosen directory ideally contains the 'mn_polvista_meta.npz'
-        sidecar run_multinest_fit saves alongside its own MultiNest output
+        sidecar run_sampling_fit saves alongside its own MultiNest output
         (model name, the alpha/epsilon values held fixed during that run,
         and the exact q/u data it was fit against) -- this makes Load
         samples fully self-contained, independent of whatever data (if
@@ -1718,15 +1868,16 @@ class SamplingMixin:
         qu_fit.py MultiNest run (no polvista sidecar at all) recognized by
         its own directory name -- see QU_FIT_MODEL_MAP."""
         start_dir = self.sampling_outdir_edit.text() or os.getcwd()
-        directory = QFileDialog.getExistingDirectory(self, 'Load MultiNest samples', start_dir)
+        directory = QFileDialog.getExistingDirectory(self, 'Load samples (dynesty or MultiNest run)', start_dir)
         if not directory:
             return
-        resolved = self._resolve_samples_directory(directory)
+        backend, prefix = self._run_in_directory(directory)
+        resolved = self._resolve_samples_directory(directory, prefix)
         if resolved is None:
             return
         model, spectral_pars, wl, q, q_err, u, u_err, sampled_idx, overrides = resolved
 
-        basename = os.path.join(directory, 'mn_')
+        basename = os.path.join(directory, prefix)
 
         self._set_sampling_busy(True, 'Loading samples...')
 
@@ -1734,7 +1885,7 @@ class SamplingMixin:
         self.ls_worker = LoadSamplesWorker(dict(
             wl=wl, q=q, q_err=q_err, u=u, u_err=u_err, model=model,
             spectral_pars=spectral_pars, outputfiles_basename=basename,
-            sampled_idx=sampled_idx, **overrides,
+            sampled_idx=sampled_idx, backend=backend, **overrides,
         ))
         self.ls_worker.finished_ok.connect(self.on_load_samples_finished)
         self.ls_worker.failed.connect(self.on_load_samples_failed)
@@ -1869,10 +2020,11 @@ class SamplingMixin:
         on_curve_samples_finished) instead of replacing the Visualization
         tab's model, sliders, posterior overlay and Corner plot."""
         start_dir = self.sampling_outdir_edit.text() or os.getcwd()
-        directory = QFileDialog.getExistingDirectory(self, 'Load MultiNest samples', start_dir)
+        directory = QFileDialog.getExistingDirectory(self, 'Load samples (dynesty or MultiNest run)', start_dir)
         if not directory:
             return
-        resolved = self._resolve_samples_directory(directory)
+        backend, prefix = self._run_in_directory(directory)
+        resolved = self._resolve_samples_directory(directory, prefix)
         if resolved is None:
             return
         model, spectral_pars, wl, q, q_err, u, u_err, sampled_idx, overrides = resolved
@@ -1880,8 +2032,8 @@ class SamplingMixin:
         self._set_sampling_busy(True, 'Loading samples...')
         self.cs_worker = LoadSamplesWorker(dict(
             wl=wl, q=q, q_err=q_err, u=u, u_err=u_err, model=model,
-            spectral_pars=spectral_pars, outputfiles_basename=os.path.join(directory, 'mn_'),
-            sampled_idx=sampled_idx, **overrides,
+            spectral_pars=spectral_pars, outputfiles_basename=os.path.join(directory, prefix),
+            sampled_idx=sampled_idx, backend=backend, **overrides,
         ))
         self.cs_worker.finished_ok.connect(lambda best_pars, errs, info, m=model: self.on_curve_samples_finished(m, best_pars, errs, info))
         self.cs_worker.failed.connect(self.on_curve_samples_failed)

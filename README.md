@@ -61,9 +61,12 @@ installs the package in editable mode so code changes are picked up without rein
 
 ### Bayesian sampling (optional)
 
-In addition to least-squares fitting, polvista can run a full Bayesian nested-sampling fit via [pymultinest](https://github.com/JohannesBuchner/PyMultiNest), giving posterior distributions and Bayesian evidence for model comparison instead of a single best-fit point.
+In addition to least-squares fitting, polvista can run a full Bayesian nested-sampling fit, giving posterior distributions and Bayesian evidence for model comparison instead of a single best-fit point. Two samplers are supported, and either one is enough:
 
-This is an optional feature that only becomes available if `pyMultiNest` is installed. `pyMultiNest` is a Python wrapper around the [MultiNest](https://github.com/JohannesBuchner/MultiNest) Fortran library. Installation instructions for both `multinest` and `pymultinest` are available in [this link](https://johannesbuchner.github.io/PyMultiNest/install.html).
+- [dynesty](https://dynesty.readthedocs.io) (`pip install dynesty`): pure Python, dynamic nested sampling. Its Sampling-tab options are the initial and per-batch number of live points, the posterior-vs-evidence weight and the stopping tolerance (`dlogz`).
+- [pymultinest](https://github.com/JohannesBuchner/PyMultiNest): a Python wrapper around the [MultiNest](https://github.com/JohannesBuchner/MultiNest) Fortran library, which has to be compiled separately. Installation instructions for both `multinest` and `pymultinest` are available in [this link](https://johannesbuchner.github.io/PyMultiNest/install.html).
+
+polvista checks at startup which of the two is installed and uses dynesty if both are; **Preferences > Nested sampling** switches between them, and the Sampling tab shows the options of the one selected. dynesty does not separate modes by itself, so polvista finds them afterwards by clustering the weighted samples (on the EVPAs and Faraday depths, like MultiNest does) and takes each cluster's evidence as its share of the total.
 
 To visualize the resulting posteriors as a corner plot, also install the [`corner`](https://corner.readthedocs.io/) package:
 

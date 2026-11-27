@@ -75,7 +75,8 @@ from polvista.models import (
 from polvista.build_model import CustomModel
 from polvista.fitting import (
     qu_fit, estimate_alpha, estimate_spectral_shape, estimate_shape_2comp, fit_statistics,
-    multinest_fit, load_previous_run, curve_statistics, expand_pars_errs)
+    multinest_fit, load_previous_run, curve_statistics, expand_pars_errs,
+    available_backends, default_backend, BACKEND_LABELS)
 from polvista.latex_stuff import latex_pixmap, fit_equation_pixmap, TexViewerDialog, comparison_tex_table
 from polvista.widgets import (
     ValueLineEdit, NUMBER_RE, SLIDER_STEPS, UNITS, WIDEST_UNIT, ModelPlot, StokesPlot, RMSynthPlot,
@@ -85,12 +86,15 @@ from polvista.sampling import SamplingMixin, warm_up_sampling_imports
 from polvista.measurements import MeasurementsMixin, DEFAULT_BANDS_BY_PRESET
 from polvista.rm_synthesis import compute_faraday_spectrum, phi_axis_half_width, FaradaySpectrumError
 
-# pymultinest (Bayesian/nested-sampling fitting) is an optional dependency --
-# it's a compiled Fortran library wrapper that's a much heavier install than
-# the rest of polvista's requirements, so the app must still run with plain
-# least-squares fitting when it isn't present. The Sampling tab is always
-# built (see MainWindow); fitting.py only imports pymultinest lazily, inside
-# multinest_fit/load_previous_run themselves, and sampling.py turns a failure
+# dynesty and pymultinest (Bayesian/nested-sampling fitting) are both optional
+# dependencies -- pymultinest is a compiled Fortran library wrapper that's a
+# much heavier install than the rest of polvista's requirements, so the app
+# must still run with plain least-squares fitting when neither is present.
+# The Sampling tab is always built (see MainWindow), showing the options of
+# whichever backend is selected (Preferences > Nested sampling; at startup
+# dynesty if it's installed, else MultiNest -- see fitting.default_backend).
+# fitting.py only imports either package lazily, inside dynesty_fit/
+# multinest_fit/load_previous_*run themselves, and sampling.py turns a failure
 # there (including the SystemExit pymultinest itself raises when its compiled
 # libmultinest.so isn't on LD_LIBRARY_PATH) into an on-screen error rather
 # than letting it kill the app.
@@ -677,6 +681,27 @@ class PreferencesDialog(QDialog):
         bands_row.addWidget(alpha_spin)
         layout.addWidget(bands_box)
 
+        # Which nested sampler the Sampling tab runs (not a figure
+        # preference: Restore leaves it alone). A package that isn't
+        # installed is greyed out.
+        sampler_box = QGroupBox('Nested sampling')
+        sampler_row = QHBoxLayout(sampler_box)
+        self.backend_group = QButtonGroup(self)
+        self.backend_buttons = {}
+        for name in ('dynesty', 'multinest'):
+            button = QRadioButton(BACKEND_LABELS[name])
+            installed = main.sampling_backends[name]
+            button.setEnabled(installed)
+            button.setToolTip(f'Use {BACKEND_LABELS[name]} for the Sampling tab.' if installed
+                              else f'{BACKEND_LABELS[name]} is not installed.')
+            button.toggled.connect(lambda on, n=name: on and self.main.set_sampling_backend(n))
+            self.backend_group.addButton(button)
+            sampler_row.addWidget(button)
+            self.backend_buttons[name] = button
+        sampler_row.addStretch(1)
+        layout.addWidget(sampler_box)
+        self.refresh_backend()
+
         restore_button = QPushButton('Restore')
         restore_button.setToolTip('Reset every figure preference to its default.')
         restore_button.clicked.connect(self.restore_defaults)
@@ -724,6 +749,15 @@ class PreferencesDialog(QDialog):
         self._register(key, button, lambda v: button.setStyleSheet(f"background-color: {v};"))
         return button
 
+    def refresh_backend(self):
+        """Tick the radio button of the backend currently in use, without
+        re-triggering set_sampling_backend."""
+        for button in self.backend_buttons.values():
+            button.blockSignals(True)
+        self.backend_buttons[self.main.sampling_backend].setChecked(True)
+        for button in self.backend_buttons.values():
+            button.blockSignals(False)
+
     def refresh_widgets(self):
         for key, refresh in self._refreshers.items():
             refresh(PLOT_PREFS[key])
@@ -763,8 +797,13 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self.rmsynth_source = None
 
         # MultiNest (Sampling tab) result state -- see apply_posterior_result,
-        # build_corner_tab, run_multinest_fit, load_samples_action.
+        # build_corner_tab, run_sampling_fit, load_samples_action.
         self.mn_worker = None
+        # Which nested-sampling packages are installed (checked once, now),
+        # and which one the Sampling tab uses -- see set_sampling_backend.
+        self.sampling_backends = available_backends()
+        self.sampling_backend = default_backend(self.sampling_backends)
+        self.mn_backend = self.sampling_backend  # backend of the most recent/running fit
         self.ls_worker = None      # background worker for load_samples_action, see LoadSamplesWorker
         self.corner_build_worker = None  # background worker for build_corner_tab, see CornerBuildWorker
         self.mn_model = None       # model func the most recent MultiNest run/load was for
@@ -1060,7 +1099,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         # The parameter sliders live under a "Visualization" tab; the
         # "Sampling" tab (MultiNest fit options) is always built -- whether
         # pymultinest itself is actually usable is only checked once Fit! is
-        # pressed there (see run_fit/run_multinest_fit), not before.
+        # pressed there (see run_fit/run_sampling_fit), not before.
         self.left_tabs = QTabWidget()
         self.left_tabs.addTab(self.param_box, 'Visualization')
         self.build_comparison_tab()
@@ -1106,7 +1145,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         # literal progress meter; sampling_progress_label carries the actual
         # live numbers (sample count, ln Z) fed by MultiNestWorker.progress.
         # Built unconditionally (harmless without pymultinest, just never
-        # shown) -- only run_multinest_fit ever makes them visible.
+        # shown) -- only run_sampling_fit ever makes them visible.
         self.sampling_progress = QProgressBar()
         self.sampling_progress.setRange(0, 0)
         self.sampling_progress.setTextVisible(False)
@@ -2061,6 +2100,18 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         if getattr(self, 'preferences_dialog', None) is not None:
             self.preferences_dialog.refresh_widgets()
 
+    def set_sampling_backend(self, name):
+        """Switch the Sampling tab to `name` ('dynesty' or 'multinest'), as
+        picked in Preferences > Nested sampling. Ignored for a package that
+        isn't installed. A fit already running keeps the backend it started
+        with."""
+        if name not in BACKEND_LABELS or not self.sampling_backends[name] or name == self.sampling_backend:
+            return
+        self.sampling_backend = name
+        self.apply_sampling_backend()
+        if getattr(self, 'preferences_dialog', None) is not None:
+            self.preferences_dialog.refresh_backend()
+
     def show_preferences(self):
         if getattr(self, 'preferences_dialog', None) is None:
             self.preferences_dialog = PreferencesDialog(self)
@@ -2586,12 +2637,12 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self.update_plot()
 
     def run_fit(self):
-        """Dispatches Fit! to the Bayesian (MultiNest) path when the
+        """Dispatches Fit! to the Bayesian (dynesty/MultiNest) path when the
         Sampling tab is the active one, or the ordinary least-squares path
-        otherwise. Whether pymultinest is actually usable is only checked
-        by run_multinest_fit itself (via fitting.multinest_fit's lazy
-        import), which reports a failure there rather than this method
-        gating the choice up front."""
+        otherwise. Whether the chosen package is actually usable is only
+        checked by run_sampling_fit itself (via the lazy import in
+        fitting.dynesty_fit/multinest_fit), which reports a failure there
+        rather than this method gating the choice up front."""
         func, _, _, _ = self.current_state()
         if getattr(func, 'is_custom', False):
             QMessageBox.information(
@@ -2599,7 +2650,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
                               "only the Visualization and Measurements tabs.")
             return
         if self.left_tabs.currentWidget() is self.sampling_tab:
-            self.run_multinest_fit()
+            self.run_sampling_fit()
         else:
             self.run_lsq_fit()
 
@@ -2607,7 +2658,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         """Least-squares fit the current model's free parameters to the
         loaded q, u data, using the sliders' current values as the initial
         guess and their bounds as the fit bounds. Shared by run_lsq_fit
-        and run_multinest_fit (see there): the latter uses this as a
+        and run_sampling_fit (see there): the latter uses this as a
         pre-fit to determine alpha/epsilon, which QU-only data can't
         otherwise constrain.
 

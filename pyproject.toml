@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-bayes = ["corner"]
+bayes = ["corner", "dynesty"]
 
 [project.scripts]
 polvista = "polvista.app:main"

@@ -392,13 +392,14 @@ def estimate_shape_2comp(freq, I, eps, nu0_1_init, nu0_2_init, alpha_init,
 # every non-spectral-kind parameter of the model; only the model's
 # `alpha`/`eps`-kind spectral params are excluded (see `pol_idx`), fed in
 # already-fit from a least-squares pre-fit (see
-# MainWindow.run_multinest_fit in app.py). Single-process only: no
+# MainWindow.run_sampling_fit in app.py). Single-process only: no
 # MPI/joblib/ProcessPoolExecutor anywhere -- polvista fits one model at a
 # time.
 import os
 import sys
 import contextlib
 import threading
+import time
 
 from scipy.special import logsumexp
 
@@ -983,17 +984,8 @@ def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
     import pymultinest
 
     spec = MODELS[model]
-    ndim_full = len(spec.params)
     kinds_pol = [spec.params[i].kind for i in idx_pol]
     ndim = len(idx_pol)
-
-    def expand(pol_pars):
-        full = [0.0] * ndim_full
-        for i, v in zip(idx_pol, pol_pars):
-            full[i] = v
-        for i, v in spectral_pars.items():
-            full[i] = v
-        return full
 
     sep_path = outputfiles_basename + 'post_separate.dat'
     if not os.path.exists(sep_path):
@@ -1020,6 +1012,32 @@ def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
         for full, scale in (param_scale or {}).items():
             pars_pol[:, list(idx_pol).index(full)] *= scale
         modes.append(mode_summary(pars_pol, weight, logz, kinds_pol, rng))
+
+    return best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
+                                  threshold=threshold, prob=prob, degenerate_pair=degenerate_pair)
+
+
+def best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
+                           threshold=2.0, prob=0.68, degenerate_pair=None):
+    """The sampler-independent half of best_family(): group already-built
+    raw `modes` (mode_summary() dicts, pol_idx-local column order, each with
+    its own local log-evidence under 'logz') into families, pool each
+    family's samples, and pick the winner -- see best_family() for the
+    return value and the selection rules. MultiNest's modes come from its
+    post_separate.dat (best_family); dynesty's are built by clustering its
+    weighted samples (dynesty_modes)."""
+    spec = MODELS[model]
+    ndim_full = len(spec.params)
+    kinds_pol = [spec.params[i].kind for i in idx_pol]
+    ndim = len(idx_pol)
+
+    def expand(pol_pars):
+        full = [0.0] * ndim_full
+        for i, v in zip(idx_pol, pol_pars):
+            full[i] = v
+        for i, v in spectral_pars.items():
+            full[i] = v
+        return full
 
     id_idx = mode_id_indices(kinds_pol)
     perms = [] if degenerate_pair is False else exchange_perms(model, spectral_pars, wl, idx_pol,
@@ -1079,6 +1097,34 @@ def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
             best['chi2'], best['lnZ'], other_families, dropped, best['evidence_lnZ'])
 
 
+def cube_to_value(kind, u_, kind_bounds):
+    """Map one unit-cube coordinate `u_` to its physical parameter value
+    for a parameter of the given `kind` -- the prior transform shared by
+    multinest_fit() and dynesty_fit(), so both samplers see the identical
+    prior. See multinest_fit() for the `kind_bounds` convention."""
+    if kind == 'X':
+        return x_from_cube(u_)
+    if kind == 'phi':
+        lo, hi, is_log = kind_bounds['phi']
+        if is_log:
+            # sign drawn from the cube's own lower/upper half, log10|phi|
+            # uniform in [lo, hi] within each half
+            if u_ < 0.5:
+                sign, u2 = -1.0, u_ / 0.5
+            else:
+                sign, u2 = 1.0, (u_ - 0.5) / 0.5
+            return sign * 10 ** (lo + u2 * (hi - lo))
+        return lo + u_ * (hi - lo)
+    if kind == 'dphi':
+        lo, hi, is_log = kind_bounds['dphi']
+        if is_log:
+            return 10 ** (lo + u_ * (hi - lo))
+        lo = max(lo, 0.0)
+        return lo + u_ * (hi - lo)
+    lo, hi = kind_bounds[kind]
+    return min(max(lo + u_ * (hi - lo), lo), hi)
+
+
 def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                    outputfiles_basename, n_live_points=400,
                    sampling_efficiency=0.2, evidence_tolerance=0.5,
@@ -1090,7 +1136,7 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     `spectral_pars` is a {index: value} map for exactly `model`'s
     `alpha`/`eps`-kind params (from a least-squares pre-fit -- see
-    MainWindow.run_multinest_fit in app.py); MultiNest never samples
+    MainWindow.run_sampling_fit in app.py); MultiNest never samples
     them, only every other ('p','X','phi','dphi','scale'-kind) parameter
     -- see `pol_idx`. This split is a fixed property of the model, not a
     dynamic fixed/free choice: every polarization-kind parameter is always
@@ -1143,33 +1189,7 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     def prior(cube, ndim_, nparams):
         for i in range(ndim_):
-            kind = kinds_cube[i]
-            if kind == 'X':
-                cube[i] = x_from_cube(cube[i])
-            elif kind == 'phi':
-                lo, hi, is_log = kind_bounds['phi']
-                if is_log:
-                    u_ = cube[i]
-                    if u_ < 0.5:
-                        sign, u2 = -1.0, u_ / 0.5
-                    else:
-                        sign, u2 = 1.0, (u_ - 0.5) / 0.5
-                    logval = lo + u2 * (hi - lo)
-                    cube[i] = sign * 10 ** logval
-                else:
-                    cube[i] = lo + cube[i] * (hi - lo)
-            elif kind == 'dphi':
-                lo, hi, is_log = kind_bounds['dphi']
-                if is_log:
-                    logval = lo + cube[i] * (hi - lo)
-                    cube[i] = 10 ** logval
-                else:
-                    lo = max(lo, 0.0)
-                    cube[i] = lo + cube[i] * (hi - lo)
-            else:
-                lo, hi = kind_bounds[kind]
-                val = lo + cube[i] * (hi - lo)
-                cube[i] = min(max(val, lo), hi)
+            cube[i] = cube_to_value(kinds_cube[i], cube[i], kind_bounds)
 
     def loglike(cube, ndim_, nparams):
         cube_vals = [cube[i] for i in range(ndim_)]
@@ -1308,7 +1328,7 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
     `wl`, `q`/`q_err`, `u`/`u_err`, `spectral_pars` must match what the
     original multinest_fit() call was given (typically round-tripped
     through a sidecar file the caller saved alongside the run's own
-    output at fit time -- see MainWindow.run_multinest_fit /
+    output at fit time -- see MainWindow.run_sampling_fit /
     load_samples_action). Same return contract as multinest_fit():
     (best_pars, errs, info).
 
@@ -1357,3 +1377,276 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
                                        degenerate_pair=degenerate_pair, param_scale=param_scale)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
                              stats['global evidence'], stats['global evidence error'], 2 * len(wl))
+
+
+# ── dynesty backend ───────────────────────────────────────────────────────────
+# Dynamic nested sampling (Speagle 2020) as an alternative to MultiNest. Same
+# unit-cube prior transform (cube_to_value), same likelihood, same downstream
+# mode-family pipeline (best_family_from_modes) -- the one thing dynesty lacks
+# is MultiNest's own mode separation (post_separate.dat + per-mode evidences),
+# so dynesty_modes() rebuilds raw "modes" from its weighted samples instead.
+
+# Sampling-tab defaults (dynesty's own, except `pfrac` -- 0.7 here rather than
+# dynesty's 0.8 -- and `dlogz`, which here is looser than dynesty's 0.01).
+DYNESTY_DEFAULTS = dict(nlive_init=250, nlive_batch=250, pfrac=0.7, dlogz=0.2)
+
+# File dynesty_fit() writes alongside its own run (basename + this) so Load
+# samples can re-cluster the run later without re-sampling -- the counterpart
+# of MultiNest's own output files.
+DYNESTY_SAMPLES_FILE = 'dynesty_samples.npz'
+
+# dynesty_modes(): two clusters of posterior samples are separate raw modes if
+# no chain of samples links them with steps smaller than MODE_GAP (single-
+# linkage cut, in units of the prior's own extent: the unit-cube coordinate for
+# phi, and the circle of circumference 1 for an EVPA). Clusters holding less
+# than MODE_MIN_SHARE of the posterior weight are absorbed into the nearest
+# larger one rather than reported as modes of their own -- sparse posterior
+# tails would otherwise be "shredded" into spurious islands (cf. Buchner 2016).
+MODE_GAP = 0.05
+MODE_MIN_SHARE = 0.005
+MODE_N_POINTS = 4000
+
+
+def split_modes(samples, samples_u, weights, kinds_cube, rng, gap=MODE_GAP, min_share=MODE_MIN_SHARE,
+                n_points=MODE_N_POINTS):
+    """Label every posterior sample with a raw-mode index (0..n_modes-1).
+
+    Mirrors what MultiNest clusters on (its `n_clustering_params`): the
+    X-kind (EVPA) and phi-kind (Faraday depth) parameters only. `samples` /
+    `samples_u` are the physical / unit-cube coordinates in cube order (see
+    cube_order), `kinds_cube` the kind of each column. EVPAs are
+    period-pi angles, so each enters as the point (cos 2X, sin 2X)/(2 pi) on a
+    circle of circumference 1 (no seam to split a mode that straddles +-pi/2);
+    phi enters as its own unit-cube coordinate -- so the log-uniform phi
+    prior is clustered in log space, as MultiNest does.
+
+    A weighted resample of the samples is single-linkage clustered (scipy),
+    cut at `gap`; every sample then takes its nearest resampled point's label.
+    """
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial import cKDTree
+
+    cols = []
+    for i, k in enumerate(kinds_cube):
+        if k == 'X':
+            cols += [np.cos(2 * samples[:, i]) / (2 * np.pi), np.sin(2 * samples[:, i]) / (2 * np.pi)]
+        elif k == 'phi':
+            cols.append(samples_u[:, i])
+    n = len(samples)
+    if not cols or n < 2:
+        return np.zeros(n, dtype=int)
+    feats = np.column_stack(cols)
+
+    pick = rng.choice(n, size=min(n_points, n), replace=True, p=weights / weights.sum())
+    pts, counts = np.unique(feats[pick], axis=0, return_counts=True)
+    if len(pts) < 2:
+        return np.zeros(n, dtype=int)
+    labels = fcluster(linkage(pts, method='single'), t=gap, criterion='distance') - 1
+
+    share = np.bincount(labels, weights=counts) / counts.sum()
+    big = share >= min_share
+    if not big.any():  # nothing clears the bar: keep the heaviest cluster only
+        big = share == share.max()
+    if not big.all():
+        keep = big[labels]
+        _, nearest = cKDTree(pts[keep]).query(pts[~keep])
+        labels = labels.copy()
+        labels[~keep] = labels[keep][nearest]
+    _, labels = np.unique(labels, return_inverse=True)  # compact 0..n_modes-1
+
+    _, nearest = cKDTree(pts).query(feats)
+    return labels[nearest]
+
+
+def dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cube, kinds_pol,
+                  rng, param_scale=None):
+    """Raw modes (mode_summary() dicts, pol_idx-local column order) from a
+    dynesty run's weighted samples -- the stand-in for MultiNest's
+    post_separate.dat blocks that best_family_from_modes() consumes.
+
+    A mode's local log-evidence is the run's ln Z plus the log of its share
+    of the (normalised) posterior weight: dynesty's importance weights sum
+    to Z, so a cluster holding a fraction f of them holds Z_mode = f * Z.
+    """
+    weights = np.exp(logwt - logz)
+    weights = weights / weights.sum()
+    labels = split_modes(samples, samples_u, weights, kinds_cube, rng)
+
+    pars_pol = np.zeros_like(samples)
+    pars_pol[:, order_cube] = samples
+    for full, scale in (param_scale or {}).items():
+        pars_pol[:, list(idx_pol).index(full)] *= scale
+
+    modes = []
+    for lab in np.unique(labels):
+        sel = labels == lab
+        w = weights[sel]
+        if w.sum() <= 0:
+            continue
+        modes.append(mode_summary(pars_pol[sel], w, float(logz + np.log(w.sum())), kinds_pol, rng))
+    return modes
+
+
+def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
+                outputfiles_basename, nlive_init=DYNESTY_DEFAULTS['nlive_init'],
+                nlive_batch=DYNESTY_DEFAULTS['nlive_batch'], pfrac=DYNESTY_DEFAULTS['pfrac'],
+                dlogz=DYNESTY_DEFAULTS['dlogz'], progress_callback=None, seed=None):
+    """Fit `model` to fractional Stokes q=Q/I, u=U/I data via dynesty's
+    Dynamic Nested Sampling, then pick the winning mode-family (see
+    best_family_from_modes()) as the reported point estimate. Same inputs
+    and return value as multinest_fit() -- `spectral_pars`, `kind_bounds`
+    and the sampled/fixed split are documented there -- so the two are
+    interchangeable for a caller.
+
+    Sampling hyper-parameters (everything else is dynesty's own default:
+    multi-ellipsoid bounds, `sample='auto'`, a single process):
+
+    `nlive_init`  live points of the baseline (static) run that first maps
+                  out the posterior.
+    `nlive_batch` live points of each later batch, added where the weight
+                  function says posterior/evidence information is highest.
+    `pfrac`       0-1 weight that function gives posterior accuracy (1 = all
+                  samples go to the parameter posteriors, 0 = all to the
+                  evidence).
+    `dlogz`       the baseline run's stopping tolerance: it stops once the
+                  estimated remaining evidence would change ln Z by less than
+                  this. The later batches are stopped by dynesty's own
+                  default criterion (an effective-sample-size target), which
+                  this does not control.
+
+    Unlike MultiNest, dynesty does not separate modes itself: they are
+    rebuilt afterwards by clustering the weighted samples (dynesty_modes),
+    with each cluster's evidence taken as its share of the global ln Z.
+
+    `progress_callback(n_samples, logZ, logZerr)`, if given, is called
+    roughly every quarter second from dynesty's own progress hook.
+
+    The run's weighted samples are saved to
+    `outputfiles_basename + DYNESTY_SAMPLES_FILE` (see
+    load_previous_dynesty_run()).
+    """
+    import dynesty  # lazy import: keeps fitting.py importable without dynesty installed
+
+    spec = MODELS[model]
+    ndim_full = len(spec.params)
+    idx_pol = pol_idx(spec)
+    kinds_pol = [spec.params[i].kind for i in idx_pol]
+    ndim = len(idx_pol)
+
+    y = np.asarray(q) + 1j * np.asarray(u)
+    y_errs = np.asarray(q_err) + 1j * np.asarray(u_err)
+    wl = np.asarray(wl)
+
+    order_cube = cube_order(kinds_pol)
+    kinds_cube = [kinds_pol[i] for i in order_cube]
+    norm_const = float(log_norm_const(y_errs))
+
+    def prior_transform(cube):
+        return np.array([cube_to_value(kinds_cube[i], cube[i], kind_bounds) for i in range(ndim)])
+
+    def loglike(x):
+        pol_vals = [None] * ndim
+        for i, local_i in enumerate(order_cube):
+            pol_vals[local_i] = x[i]
+        m_pars = [0.0] * ndim_full
+        for i, v in zip(idx_pol, pol_vals):
+            m_pars[i] = v
+        for i, v in spectral_pars.items():
+            m_pars[i] = v
+        wres = weighted_residuals(m_pars, wl, y, y_errs, model)
+        ll = -0.5 * float(np.sum(wres ** 2)) - norm_const
+        return ll if np.isfinite(ll) else -np.inf
+
+    last_emit = [0.0]
+
+    def print_func(res, niter, ncall, **_kwargs):
+        if progress_callback is None:
+            return
+        now = time.monotonic()
+        if now - last_emit[0] < 0.25:
+            return
+        last_emit[0] = now
+        try:
+            # sigma(ln Z) ~ sqrt(H/K) (Speagle 2020, eq. A45: H = information,
+            # K = live points); the record carries no error itself. K is the
+            # baseline run's, so this is only rough once batches vary it.
+            err = float(np.sqrt(max(float(res.h), 0.0) / nlive_init))
+            progress_callback(int(ncall), float(res.logz), err if np.isfinite(err) else 0.0)
+        except Exception:
+            pass
+
+    sampler = dynesty.DynamicNestedSampler(
+        loglike, prior_transform, ndim, nlive=nlive_init,
+        rstate=np.random.default_rng(seed))
+    sampler.run_nested(
+        nlive_init=nlive_init, nlive_batch=nlive_batch, dlogz_init=dlogz,
+        wt_kwargs={'pfrac': pfrac}, print_progress=True, print_func=print_func)
+    res = sampler.results
+
+    global_logz = float(res.logz[-1])
+    global_logz_err = float(res.logzerr[-1])
+    os.makedirs(os.path.dirname(outputfiles_basename), exist_ok=True)
+    np.savez(outputfiles_basename + DYNESTY_SAMPLES_FILE,
+             samples=res.samples, samples_u=res.samples_u, logwt=res.logwt, logl=res.logl,
+             logz=global_logz, logzerr=global_logz_err)
+
+    modes = dynesty_modes(res.samples, res.samples_u, res.logwt, global_logz, idx_pol, order_cube,
+                          kinds_cube, kinds_pol, np.random.default_rng(42))
+    best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol)
+    return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
+                           global_logz, global_logz_err, 2 * len(wl))
+
+
+def load_previous_dynesty_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_basename,
+                              sampled_idx=None, degenerate_pair=None, param_scale=None):
+    """dynesty's counterpart of load_previous_run(): re-cluster an already-
+    completed dynesty_fit() run from the weighted samples it saved at
+    `outputfiles_basename + DYNESTY_SAMPLES_FILE`, with no sampling. Same
+    arguments and (best_pars, errs, info) return value as load_previous_run()
+    -- see there for `sampled_idx`/`degenerate_pair`/`param_scale`."""
+    spec = MODELS[model]
+    idx_pol = sampled_idx if sampled_idx is not None else pol_idx(spec)
+    kinds_pol = [spec.params[i].kind for i in idx_pol]
+    order_cube = cube_order(kinds_pol)
+    kinds_cube = [kinds_pol[i] for i in order_cube]
+
+    y = np.asarray(q) + 1j * np.asarray(u)
+    y_errs = np.asarray(q_err) + 1j * np.asarray(u_err)
+    wl = np.asarray(wl)
+
+    path = outputfiles_basename + DYNESTY_SAMPLES_FILE
+    if not os.path.exists(path):
+        raise FileNotFoundError(f'{path} not found -- was this run sampled with dynesty?')
+    saved = np.load(path)
+    global_logz, global_logz_err = float(saved['logz']), float(saved['logzerr'])
+
+    modes = dynesty_modes(saved['samples'], saved['samples_u'], saved['logwt'], global_logz, idx_pol,
+                          order_cube, kinds_cube, kinds_pol, np.random.default_rng(42), param_scale=param_scale)
+    best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
+                                                degenerate_pair=degenerate_pair)
+    return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
+                           global_logz, global_logz_err, 2 * len(wl))
+
+
+# ── Nested-sampling backend selection ───────────────────────────────────────────
+BACKEND_LABELS = {'dynesty': 'dynesty', 'multinest': 'MultiNest'}
+
+
+def available_backends():
+    """{'dynesty': bool, 'multinest': bool}: whether each nested-sampling
+    package can be found. A cheap import-free probe (importlib.find_spec) so
+    it can run at startup -- pymultinest in particular is slow to import (see
+    sampling.warm_up_sampling_imports). It can't tell a pymultinest whose
+    compiled libmultinest.so is missing (that only shows up as the SystemExit
+    pymultinest raises on import, reported when a fit is started)."""
+    from importlib.util import find_spec
+    return {'dynesty': find_spec('dynesty') is not None,
+            'multinest': find_spec('pymultinest') is not None}
+
+
+def default_backend(available=None):
+    """The backend polvista starts with: dynesty if it's installed (even when
+    MultiNest is too), else MultiNest -- also what's used when neither is, so
+    the Sampling tab still builds and Fit! reports the missing package."""
+    available = available_backends() if available is None else available
+    return 'dynesty' if available['dynesty'] else 'multinest'
