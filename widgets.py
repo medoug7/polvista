@@ -1184,10 +1184,10 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
             wl_qu = np.sqrt(w2_grid)
         with spectral_state(c['spectral']):
             for sample in c.get('sample_pars', ()):
-                s_I = stokes_I(wl_ext, n_comp, sample, nu_min=nu_min)
+                s_I = stokes_I(wl_ext, n_comp, sample, nu_min=nu_min, model=func)
                 lines += self.ax_I.plot(nu_s, s_I[order], zorder=3)
                 if self.mode == 'Polar':
-                    s_Iq = stokes_I(wl_qu, n_comp, sample, nu_min=nu_min)
+                    s_Iq = stokes_I(wl_qu, n_comp, sample, nu_min=nu_min, model=func)
                     s_Q, s_U = stokes_QU(wl_qu, func, n_comp, sample, nu_min=nu_min, I=s_Iq)
                     lines += self.ax_QU.plot(100 * s_Q / s_Iq, 100 * s_U / s_Iq, zorder=3)
                 else:
@@ -1216,14 +1216,14 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
             for c in self.perm_curves:
                 func, n_comp, pars = c['func'], c['n_components'], c['pars']
                 with spectral_state(c['spectral']):
-                    I = stokes_I(wl_ext, n_comp, pars, nu_min=nu_min)
+                    I = stokes_I(wl_ext, n_comp, pars, nu_min=nu_min, model=func)
                     Q, U = stokes_QU(wl_ext, func, n_comp, pars, nu_min=nu_min, I=I)
                     arr = dict(I=I[order], Q=Q[order], U=U[order])
                     if self.mode == 'Polar':
                         w2_grid = np.linspace(wl_ext.max() ** 2, wl_ext.min() ** 2,
                                               min(len(wl_ext), QU_POLAR_MAX_SEGMENTS))
                         wl_qu = np.sqrt(w2_grid)
-                        I_qu = stokes_I(wl_qu, n_comp, pars, nu_min=nu_min)
+                        I_qu = stokes_I(wl_qu, n_comp, pars, nu_min=nu_min, model=func)
                         Q_qu, U_qu = stokes_QU(wl_qu, func, n_comp, pars, nu_min=nu_min, I=I_qu)
                         arr['q'], arr['u'] = 100 * Q_qu / I_qu, 100 * U_qu / I_qu
                 sample_lines = self._sample_lines(c, wl_ext, nu_min, order, nu_s)
@@ -1476,7 +1476,7 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
         'two_comp'/'I1_s'/'Q1_s'/'U1_s'/'I2_s'/'Q2_s'/'U2_s' (the *_s
         component keys are None unless two_comp). Also keeps ax_I's
         legend (I vs I/I1/I2[/I3]) in sync with the component count."""
-        I = stokes_I(wl_ext, n_components, pars, nu_min=nu_min)
+        I = stokes_I(wl_ext, n_components, pars, nu_min=nu_min, model=model_func)
         Q, U = stokes_QU(wl_ext, model_func, n_components, pars, nu_min=nu_min, I=I)
         nu_ghz = C / wl_ext / 1e9
 
@@ -1511,7 +1511,7 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
         if samples_changed:
             for i, ln_I in enumerate(self.sample_lines_I):
                 if show_samples:
-                    s_I = stokes_I(wl_ext, n_components, self.posterior_samples[i], nu_min=nu_min)[order]
+                    s_I = stokes_I(wl_ext, n_components, self.posterior_samples[i], nu_min=nu_min, model=model_func)[order]
                     ln_I.set_data(nu_s, s_I)
                 else:
                     ln_I.set_data([], [])
@@ -1534,7 +1534,7 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
         n_qu = min(len(wl_ext), QU_POLAR_MAX_SEGMENTS)
         w2_grid = np.linspace(w2_max, w2_min, n_qu)
         wl_qu = np.sqrt(w2_grid)
-        I_qu = stokes_I(wl_qu, n_components, pars, nu_min=nu_min)
+        I_qu = stokes_I(wl_qu, n_components, pars, nu_min=nu_min, model=model_func)
         Q_qu, U_qu = stokes_QU(wl_qu, model_func, n_components, pars, nu_min=nu_min, I=I_qu)
         q_s, u_s = 100 * Q_qu / I_qu, 100 * U_qu / I_qu  # percent
         points = np.column_stack([q_s, u_s]).reshape(-1, 1, 2)
@@ -1564,7 +1564,7 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
         if polar_changed:
             for i, ln_QU in enumerate(self.sample_lines_QU):
                 if show_samples:
-                    s_I = stokes_I(wl_qu, n_components, self.posterior_samples[i], nu_min=nu_min)
+                    s_I = stokes_I(wl_qu, n_components, self.posterior_samples[i], nu_min=nu_min, model=model_func)
                     s_Q, s_U = stokes_QU(wl_qu, model_func, n_components, self.posterior_samples[i], nu_min=nu_min, I=s_I)
                     ln_QU.set_data(100 * s_Q / s_I, 100 * s_U / s_I)
                 else:

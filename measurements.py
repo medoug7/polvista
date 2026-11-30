@@ -717,7 +717,7 @@ class MeasurementsMixin:
             n = len(freqs_ghz)
             wl_arr = C / (freqs_ghz * 1e9)  # m
 
-            I_true = stokes_I(wl_arr, spec.n_components, pars, nu_min=nu_min)
+            I_true = stokes_I(wl_arr, spec.n_components, pars, nu_min=nu_min, model=func)
             fit_true = model_fit_pinned(func, wl_arr, pars, wl_pivot)
             Q_true, U_true = fit_true.real * I_true, fit_true.imag * I_true
 

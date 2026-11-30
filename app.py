@@ -1647,6 +1647,14 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         row.addWidget(combo)
         return container, combo
 
+    def _wire_spectral_slider(self, sl):
+        """Hook a nu_0/T/beta slider up like the model's own parameter
+        sliders: throttled redraws (on_spectral_value_changed) plus the
+        mid-drag point cap/drag mode and final full-resolution redraw."""
+        sl.valueChanged.connect(self.on_spectral_value_changed)
+        sl.slider.sliderPressed.connect(self.on_slider_drag_started)
+        sl.slider.sliderReleased.connect(self.on_slider_drag_ended)
+
     def build_nu0_slider(self, lo_ghz, hi_ghz, default_ghz, latex, description):
         """One nu_0 ParamSlider (log-scale, like a dphi slider) for the
         Spectrum box's SSA/thermal turnover-frequency controls -- see
@@ -1663,7 +1671,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         sl = ParamSlider(Param('nu0', latex, 'nu0', description), lo_ghz, hi_ghz)
         sl.set_value(default_ghz)
         sl.fix_checkbox.setChecked(True)
-        sl.valueChanged.connect(self.on_spectral_shape_changed)
+        self._wire_spectral_slider(sl)
         return sl
 
     def build_temp_slider(self, lo_k, hi_k, default_k, latex, description):
@@ -1672,7 +1680,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         sl = ParamSlider(Param('temp', latex, 'temp', description), lo_k, hi_k)
         sl.set_value(default_k)
         sl.fix_checkbox.setChecked(True)
-        sl.valueChanged.connect(self.on_spectral_shape_changed)
+        self._wire_spectral_slider(sl)
         return sl
 
     def build_beta_slider(self, lo, hi, default, latex, description):
@@ -1681,7 +1689,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         sl = ParamSlider(Param('beta', latex, 'scale', description), lo, hi)
         sl.set_value(default)
         sl.fix_checkbox.setChecked(True)
-        sl.valueChanged.connect(self.on_spectral_shape_changed)
+        self._wire_spectral_slider(sl)
         return sl
 
     def nu0_bounds_ghz(self):
@@ -1765,6 +1773,15 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
             kwargs[T_key] = self.temp_sliders[k].value() if needs_temp[k] else None
             kwargs[beta_key] = self.beta_sliders[k].value() if needs_beta[k] else None
         set_spectral_shape(**kwargs)
+
+    def on_spectral_value_changed(self, *_):
+        """Slot for the nu_0/T/beta sliders' value changes: the models'
+        spectral state is re-synced immediately (a throttled redraw must
+        still see the latest value), but the equation card only depends on
+        the shape dropdowns, and the redraw goes through the throttle like
+        any other slider."""
+        self.sync_spectrum_ui()
+        self.request_update_plot()
 
     def on_spectral_shape_changed(self, *_):
         """Slot for the Spectrum box's shape dropdown(s) and nu_0/T spin
@@ -2510,6 +2527,9 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         custom_model_action = QAction('Custom models', self)
         custom_model_action.triggered.connect(self.show_custom_model_help)
         help_menu.addAction(custom_model_action)
+        absorption_action = QAction('Polarized absorption', self)
+        absorption_action.triggered.connect(self.show_absorption_help)
+        help_menu.addAction(absorption_action)
         qufitting_action = QAction('QU-fitting', self)
         qufitting_action.triggered.connect(self.show_qufitting_help)
         help_menu.addAction(qufitting_action)
@@ -2871,7 +2891,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         # nu_min=None (the default, plot-range-derived normalization) unless
         # a fit has anchored it to the loaded data since the last Reset
         # Parameters/Clear Data -- matches whatever's currently on screen.
-        I = stokes_I(wl_ext, spec.n_components, pars, nu_min=self.data_nu_min)
+        I = stokes_I(wl_ext, spec.n_components, pars, nu_min=self.data_nu_min, model=func)
         Q, U = stokes_QU(wl_ext, func, spec.n_components, pars, nu_min=self.data_nu_min)
         freq_hz = C / wl_ext
         order = np.argsort(freq_hz)
@@ -3114,7 +3134,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
 
 
     def show_custom_model_help(self):
-        if getattr(self, 'custom_model_dialog', None) is None:
+        if getattr(self, 'custom_dialog', None) is None:
             tex_path = os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), 'help', 'Custom_models.tex')
             self.custom_dialog = TexViewerDialog(
@@ -3122,6 +3142,17 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self.custom_dialog.show()
         self.custom_dialog.raise_()
         self.custom_dialog.activateWindow()
+
+
+    def show_absorption_help(self):
+        if getattr(self, 'absorption_dialog', None) is None:
+            tex_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), 'help', 'absorption.tex')
+            self.absorption_dialog = TexViewerDialog(
+                'Polarized absorption', tex_path, parent=self)
+        self.absorption_dialog.show()
+        self.absorption_dialog.raise_()
+        self.absorption_dialog.activateWindow()
 
 
     def show_qufitting_help(self):
