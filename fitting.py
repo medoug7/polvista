@@ -1387,8 +1387,10 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
 # so dynesty_modes() rebuilds raw "modes" from its weighted samples instead.
 
 # Sampling-tab defaults (dynesty's own, except `pfrac` -- 0.7 here rather than
-# dynesty's 0.8 -- and `dlogz`, which here is looser than dynesty's 0.01).
-DYNESTY_DEFAULTS = dict(nlive_init=250, nlive_batch=250, pfrac=0.7, dlogz=0.2)
+# dynesty's 0.8 -- and `dlogz`, which here is looser than dynesty's 0.01). The
+# live-point numbers aren't here: they default per model to the same
+# ModelSpec.n_live_points preset MultiNest uses.
+DYNESTY_DEFAULTS = dict(pfrac=0.7, dlogz=0.2)
 
 # File dynesty_fit() writes alongside its own run (basename + this) so Load
 # samples can re-cluster the run later without re-sampling -- the counterpart
@@ -1488,8 +1490,8 @@ def dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cu
 
 
 def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
-                outputfiles_basename, nlive_init=DYNESTY_DEFAULTS['nlive_init'],
-                nlive_batch=DYNESTY_DEFAULTS['nlive_batch'], pfrac=DYNESTY_DEFAULTS['pfrac'],
+                outputfiles_basename, nlive_init=None,
+                nlive_batch=None, pfrac=DYNESTY_DEFAULTS['pfrac'],
                 dlogz=DYNESTY_DEFAULTS['dlogz'], progress_callback=None, seed=None):
     """Fit `model` to fractional Stokes q=Q/I, u=U/I data via dynesty's
     Dynamic Nested Sampling, then pick the winning mode-family (see
@@ -1498,13 +1500,20 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     and the sampled/fixed split are documented there -- so the two are
     interchangeable for a caller.
 
+    New points are drawn by random slice sampling (`sample='rslice'`).
+    dynesty's own 'auto' choice is uniform sampling below 10 dimensions, which
+    on multi-component models wastes nearly all its time on proposals outside
+    the unit cube and may not converge in any practical time.
+
     Sampling hyper-parameters (everything else is dynesty's own default:
-    multi-ellipsoid bounds, `sample='auto'`, a single process):
+    multi-ellipsoid bounds, a single process):
 
     `nlive_init`  live points of the baseline (static) run that first maps
-                  out the posterior.
+                  out the posterior. None (default): the model's own
+                  ModelSpec.n_live_points, as for MultiNest.
     `nlive_batch` live points of each later batch, added where the weight
                   function says posterior/evidence information is highest.
+                  None (default): the model's own ModelSpec.n_live_points.
     `pfrac`       0-1 weight that function gives posterior accuracy (1 = all
                   samples go to the parameter posteriors, 0 = all to the
                   evidence).
@@ -1532,6 +1541,8 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     idx_pol = pol_idx(spec)
     kinds_pol = [spec.params[i].kind for i in idx_pol]
     ndim = len(idx_pol)
+    nlive_init = spec.n_live_points if nlive_init is None else nlive_init
+    nlive_batch = spec.n_live_points if nlive_batch is None else nlive_batch
 
     y = np.asarray(q) + 1j * np.asarray(u)
     y_errs = np.asarray(q_err) + 1j * np.asarray(u_err)
@@ -1576,7 +1587,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
             pass
 
     sampler = dynesty.DynamicNestedSampler(
-        loglike, prior_transform, ndim, nlive=nlive_init,
+        loglike, prior_transform, ndim, nlive=nlive_init, sample='rslice',
         rstate=np.random.default_rng(seed))
     sampler.run_nested(
         nlive_init=nlive_init, nlive_batch=nlive_batch, dlogz_init=dlogz,

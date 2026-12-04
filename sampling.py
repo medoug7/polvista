@@ -1105,7 +1105,7 @@ class SamplingMixin:
 
         self.sampling_nlive_init = QSpinBox()
         self.sampling_nlive_init.setRange(10, 100000)
-        self.sampling_nlive_init.setValue(dflt['nlive_init'])
+        self.sampling_nlive_init.setValue(MODELS[self.model_combo.currentData()].n_live_points)
         option_row('Initial live points:',
                    'Live points of the first (baseline) run, which maps out the\n'
                    'posterior. More points resolve it, and any separate modes,\n'
@@ -1114,7 +1114,7 @@ class SamplingMixin:
 
         self.sampling_nlive_batch = QSpinBox()
         self.sampling_nlive_batch.setRange(10, 100000)
-        self.sampling_nlive_batch.setValue(dflt['nlive_batch'])
+        self.sampling_nlive_batch.setValue(MODELS[self.model_combo.currentData()].n_live_points)
         option_row('Live points per batch:',
                    'Live points in each follow-up batch. Batches add samples\n'
                    'where the posterior or the evidence needs them most. More\n'
@@ -1224,7 +1224,7 @@ class SamplingMixin:
         both rows rather than per-row, that switches them both between a
         linear and log10-magnitude sampling range together.
 
-        Also resets the # of live points spin box to the new model's own
+        Also resets the live-point spin boxes (both backends) to the new model's own
         preset (see build_sampling_tab/models.ModelSpec.n_live_points),
         same as the bounds rows themselves -- any manual override the user
         had set for the *previous* model doesn't carry over, matching how
@@ -1243,7 +1243,8 @@ class SamplingMixin:
 
         spec = MODELS[self.model_combo.currentData()]
         lo_bounds, hi_bounds = spec.bounds
-        self.sampling_n_live.setValue(spec.n_live_points)
+        for box in (self.sampling_n_live, self.sampling_nlive_init, self.sampling_nlive_batch):
+            box.setValue(spec.n_live_points)
 
         self.sampling_bounds_layout.takeAt(self.sampling_bounds_layout.count() - 1)
 
