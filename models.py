@@ -4,6 +4,7 @@
 import re
 import math
 import contextlib
+import threading
 from collections import OrderedDict
 import numpy as np
 import sympy
@@ -171,9 +172,34 @@ def spectral_state(state):
         set_spectral_shape(**saved)
 
 
+# Thread-local override of the reference frequency a model derives from
+# min(nu) of the wavelengths it is handed (see band_nu0/spectral_weights_n).
+# fitting.ChannelAverage evaluates a model on sub-channel nodes that reach
+# half a channel below the data's own lowest frequency; pinning keeps the
+# two-component spectral pivot at the data's nu_min, as for a plain fit.
+# Thread-local so a fit running in a worker thread never moves the pivot of
+# a plot being drawn on the main thread.
+_PINNED = threading.local()
+
+
+@contextlib.contextmanager
+def pinned_nu_min(nu_min):
+    """Within this block, a model call with no explicit nu_min uses
+    `nu_min` [MHz] instead of min(nu) of its own wavelength array."""
+    prev = getattr(_PINNED, 'nu_min', None)
+    _PINNED.nu_min = nu_min
+    try:
+        yield
+    finally:
+        _PINNED.nu_min = prev
+
+
 def band_nu0(nu, nu_min):
-    """The shared power-law reference frequency: `nu_min` if given,
-    otherwise the lowest frequency spanned by `nu` itself."""
+    """The shared power-law reference frequency: `nu_min` if given, else a
+    pinned one (pinned_nu_min), otherwise the lowest frequency spanned by
+    `nu` itself."""
+    if nu_min is None:
+        nu_min = getattr(_PINNED, 'nu_min', None)
     return nu_min if nu_min is not None else np.min(nu)
 
 
@@ -373,6 +399,8 @@ def spectral_weights_n(x, eps, alphas, nu_min=None):
     nu_min -- see MainWindow.data_nu_min)."""
     n = len(alphas)
     x = np.asarray(x)
+    if nu_min is None:
+        nu_min = getattr(_PINNED, 'nu_min', None)  # see pinned_nu_min
     # Memoized: a fit holds epsilon/alpha and the wavelengths fixed across
     # every likelihood call, and a plot refresh asks for the same weights
     # several times (stokes_I, stokes_components, ...).

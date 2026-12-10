@@ -30,7 +30,8 @@ from matplotlib.figure import Figure
 from polvista.models import (MODELS, MODELS_BY_NAME, LEGACY_MODELS, get_model_by_name, legacy_dphi_scale,
                              legacy_to_composite)
 from polvista.fitting import (multinest_fit, load_previous_run, dynesty_fit, load_previous_dynesty_run,
-                              DYNESTY_DEFAULTS, DYNESTY_SAMPLES_FILE, BACKEND_LABELS,
+                              DYNESTY_DEFAULTS, DYNESTY_SAMPLES_FILE, BACKEND_LABELS, channel_average,
+                              bw_depol_phi50,
                               expand_pars_errs, estimate_alpha, pol_idx, wrap_pm_halfpi)
 from polvista.latex_stuff import latex_pixmap
 from polvista.widgets import ValueLineEdit, NUMBER_RE, SLIDER_STEPS, UNITS, WIDEST_UNIT
@@ -498,6 +499,31 @@ class SamplingBoundsRow(QWidget):
         self.log_flag = is_log
         lo, hi = self.extent_now
         self.set_values(lo, hi)
+        self.boundsChanged.emit()
+
+    def set_upper_bound(self, value):
+        """Set a phi/dphi row's upper bound to `value` [rad/m^2] (its
+        log10 in log-uniform mode, keeping the current lower bound; in linear
+        mode phi becomes (-value, value) and dphi (0, value)), widening the
+        slider's own extent first if `value` lies beyond it. Used by
+        SamplingMixin.apply_bw_prior_limits."""
+        if self.log_flag:
+            hi = float(np.log10(value))
+            lo_e, hi_e = self.log_extent
+            self.log_extent = (lo_e, max(hi_e, hi))
+            self.set_values(min(self.values()[0], hi), hi)
+        else:
+            m = max(self.linear_extent[1], value)
+            self.linear_extent = (-m, m)
+            self.set_values(-value if self.kind == 'phi' else 0.0, value)
+        self.boundsChanged.emit()
+
+    def reset_extent(self):
+        """Back to the default extents, spanning the whole of the current
+        mode's (undoes set_upper_bound)."""
+        self.linear_extent = SAMPLING_LINEAR_RANGE
+        self.log_extent = SAMPLING_LOG_RANGES[self.kind]
+        self.set_values(*self.extent_now)
         self.boundsChanged.emit()
 
     def format(self, val):
@@ -1010,7 +1036,7 @@ class SamplingMixin:
         sampling_layout.addLayout(outdir_row)
 
         # One options page per nested-sampling backend (Preferences >
-        # Nested sampling picks which is shown, see apply_sampling_backend);
+        # Fitting picks which is shown, see apply_sampling_backend);
         # the output directory, prior bounds and Load samples below are
         # shared by both.
         self.sampling_backend_label = QLabel()
@@ -1172,6 +1198,12 @@ class SamplingMixin:
         sampling_bounds_scroll.setWidgetResizable(True)
         sampling_bounds_scroll.setWidget(self.sampling_bounds_box)
         sampling_layout.addWidget(sampling_bounds_scroll, stretch=1)
+        # Shown while the phi/dphi upper bounds come from the data's channel
+        # widths -- see apply_bw_prior_limits.
+        self.sampling_bw_label = QLabel()
+        self.sampling_bw_label.setWordWrap(True)
+        self.sampling_bw_label.hide()
+        sampling_layout.addWidget(self.sampling_bw_label)
 
         # Bottom-left of the tab (the bounds scroll area above already
         # claims all remaining vertical space via stretch=1, so this
@@ -1300,6 +1332,43 @@ class SamplingMixin:
             row = self.sampling_bounds_rows.get(kind)
             if row is not None:
                 row.set_log_mode(is_log)
+        self.apply_bw_prior_limits()
+
+    def apply_bw_prior_limits(self):
+        """bwpredict-style prior limits: when the loaded data's channel
+        widths are known (a CSV bandwidth column under Preferences > Fitting
+        > Auto, or a Standard bandwidth), set the phi and sigma_phi rows'
+        upper bounds to fitting.bw_depol_phi50 -- the Faraday depth at which
+        the most depolarized channel keeps only half its polarized signal.
+        Re-run whenever the data, the model (rebuild_sampling_bounds, via
+        on_sampling_log_toggled), the log/linear mode or the bandwidth
+        setting change; otherwise (no known widths) a row it had limited
+        goes back to its default extent."""
+        rows = getattr(self, 'sampling_bounds_rows', {})
+        label = getattr(self, 'sampling_bw_label', None)
+        widths = self.bw_limit_widths()
+        if widths is None:
+            if self.bw_limits_applied:
+                for kind in ('phi', 'dphi'):
+                    if kind in rows:
+                        rows[kind].reset_extent()
+                self.bw_limits_applied = False
+            if label is not None:
+                label.hide()
+            return
+        phi50 = bw_depol_phi50(self.fit_data[5], widths)
+        for kind in ('phi', 'dphi'):
+            if kind in rows:
+                rows[kind].set_upper_bound(phi50)
+        self.bw_limits_applied = True
+        if label is not None:
+            source = ('Standard bandwidth' if self.bw_mode == 'standard'
+                      else "the data's bandwidth column")
+            label.setText(f'φ, σ_φ ≤ {phi50:.3g} rad/m²: 50% bandwidth depolarization of the '
+                          f'most depolarized channel ({source}).')
+            label.setToolTip("Set automatically from Preferences > Fitting > Bandwidth depolarization.\n"
+                             "Changing the data, the model or that setting sets it again.")
+            label.show()
 
     def make_sampling_bounds_row(self, kind, param, lo, hi):
         if kind == 'p':
@@ -1314,8 +1383,8 @@ class SamplingMixin:
         return SamplingBoundsRow(kind, param.latex, UNITS['scale'], (lo, hi), (lo, hi))
 
     def run_sampling_fit(self):
-        """Bayesian (dynesty or MultiNest, per Preferences > Nested
-        sampling -- `self.sampling_backend`) fit for the Sampling tab's Fit!
+        """Bayesian (dynesty or MultiNest, per Preferences > Fitting --
+        `self.sampling_backend`) fit for the Sampling tab's Fit!
         button.
 
         First runs the ordinary least-squares pre-fit (fit_spectrum_lsq)
@@ -1374,11 +1443,20 @@ class SamplingMixin:
         # (model, the alpha/epsilon values held fixed, and the q/u data it
         # was fit against) without needing that data to still be loaded.
         os.makedirs(os.path.dirname(basename), exist_ok=True)
+        # chan_width is saved only when the run models bandwidth
+        # depolarization, so Load samples re-evaluates it the same way.
+        # Largest Faraday depth the prior reaches (|phi| + sigma_phi), which
+        # the channel averaging must integrate accurately.
+        def magnitude(b):  # (lo, hi, is_log) -> largest |value| in rad/m^2
+            return 10 ** b[1] if b[2] else max(abs(b[0]), abs(b[1]))
+        reach = sum(magnitude(kind_bounds[k]) for k in ('phi', 'dphi') if k in kind_bounds)
+        chan = self.fit_channels(reach)
         np.savez(basename + 'polvista_meta.npz',
                   model=func.__name__,
                   spectral_idx=np.array(list(spectral_pars.keys())),
                   spectral_val=np.array(list(spectral_pars.values())),
-                  wl=wl, q=q, q_err=q_err, u=u, u_err=u_err)
+                  wl=wl, q=q, q_err=q_err, u=u, u_err=u_err,
+                  **({} if chan is None else {'chan_width': chan.chan_width_hz, 'chan_phi_max': reach}))
 
         self._set_sampling_busy(True, f'Starting {BACKEND_LABELS[backend]}...')
 
@@ -1386,7 +1464,7 @@ class SamplingMixin:
         self.mn_backend = backend
         common = dict(wl=wl, q=q, q_err=q_err, u=u, u_err=u_err, model=func,
                       spectral_pars=spectral_pars, kind_bounds=kind_bounds,
-                      outputfiles_basename=basename)
+                      outputfiles_basename=basename, chan=chan)
         if backend == 'dynesty':
             self.mn_worker = DynestyWorker(dict(
                 common,
@@ -1456,6 +1534,8 @@ class SamplingMixin:
                                 f"({dropped['evidence_share']:.2g}% evidence)")
 
         lines = [f"winning family: {info['evidence_share']:.2f}% evidence share"]
+        if info.get('bw_depol'):
+            lines.append('bandwidth depolarization modelled')
         if family_bits:
             lines.append('; '.join(family_bits))
         lines += self._format_fit_stats_block(
@@ -1844,6 +1924,12 @@ class SamplingMixin:
                     overrides = {'param_scale': legacy_dphi_scale(model)}
                 spectral_pars = {int(i): float(v) for i, v in zip(meta['spectral_idx'], meta['spectral_val'])}
                 wl, q, q_err, u, u_err = meta['wl'], meta['q'], meta['q_err'], meta['u'], meta['u_err']
+                if 'chan_width' in meta.files:
+                    # The run modelled bandwidth depolarization: re-cluster
+                    # it under the same likelihood, whatever the current
+                    # Preferences > Fitting setting.
+                    phi_max = float(meta['chan_phi_max']) if 'chan_phi_max' in meta.files else None
+                    overrides['chan'] = channel_average(wl, meta['chan_width'], phi_max)
             except (Exception, SystemExit) as e:
                 # SystemExit included: see MultiNestWorker.run -- this runs on
                 # the main thread, so letting it escape uncaught would exit the
@@ -1968,7 +2054,7 @@ class SamplingMixin:
                 if not csv_path:
                     return None
             try:
-                freq, I, _Q, _U, _I_err, _Q_err, _U_err = load_vapola_csv(csv_path)
+                freq, I, _Q, _U, _I_err, _Q_err, _U_err, _bw = load_vapola_csv(csv_path)
             except (OSError, ValueError, KeyError) as e:
                 QMessageBox.warning(self, 'Load samples', f'Failed to load data CSV:\n{csv_path}\n\n{e}')
                 return None

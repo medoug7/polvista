@@ -50,7 +50,7 @@ def fit_one(csv, args):
     outdir.mkdir(parents=True, exist_ok=True)
     basename = str(outdir / 'mn_')
 
-    freq, I, Q, U, I_err, Q_err, U_err = load_vapola_csv(csv)
+    freq, I, Q, U, I_err, Q_err, U_err, _chan_width = load_vapola_csv(csv)
     wl, q, q_err, u, u_err = fractional_qu(freq, I, Q, U, I_err, Q_err, U_err)
     if args.fmin is not None:
         keep = freq >= args.fmin * 1e9

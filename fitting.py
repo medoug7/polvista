@@ -30,15 +30,101 @@ never touched: (a, b) is converted back to physical (p, X) before every
 import numpy as np
 from scipy.optimize import least_squares
 
-from polvista.models import MODELS, intensity_shape, is_composite
+from polvista.models import MODELS, C, intensity_shape, is_composite, pinned_nu_min, stokes_I
 
 EPS = 1e-10
 
 
-def weighted_residuals(params, wl, y_obs, sigma, model):
+# ── Bandwidth depolarization ──────────────────────────────────────────────────
+# Gauss-Legendre nodes per channel: at least BW_NODES, more when the largest
+# Faraday depth allowed (`phi_max`) makes the phase exp(2i phi lambda^2) turn
+# by span = 2|phi|delta(lambda^2) radians across a channel. n >= span/2 + 16
+# integrates it to <1e-9 (the minimum needed is ~span/2.8 for large spans).
+BW_NODES = 32
+
+
+def bw_nodes_needed(phi_max, dl2_max):
+    """Gauss-Legendre nodes per channel for |phi| <= `phi_max` [rad/m^2]
+    across channels up to `dl2_max` [m^2] wide in lambda^2."""
+    return max(BW_NODES, int(np.ceil(phi_max * dl2_max)) + 16)
+
+
+def channel_dl2(nu_hz, width_hz):
+    """Width of each channel in lambda^2 [m^2]: (c/nu_lo)^2 - (c/nu_hi)^2."""
+    nu_hz, width_hz = np.asarray(nu_hz, dtype=float), np.abs(np.asarray(width_hz, dtype=float))
+    return (C / (nu_hz - width_hz / 2)) ** 2 - (C / (nu_hz + width_hz / 2)) ** 2
+
+
+def bw_depol_phi50(nu_hz, width_hz):
+    """Faraday depth [rad/m^2] at which the most bandwidth-depolarized
+    channel (largest width in lambda^2: the lowest-frequency one when the
+    widths are equal) has lost half its polarized signal: sqrt(3)/delta
+    lambda^2 (Brentjens & de Bruyn 2005, eq. 15; RM-Tools' default
+    phi_max). Beyond it the data rapidly lose sensitivity to the source."""
+    return float(np.sqrt(3) / np.max(channel_dl2(nu_hz, width_hz)))
+
+
+class ChannelAverage:
+    """Forward model of bandwidth depolarization: what a correlator channel
+    (or a whole spectral window averaged to one channel) of width
+    `chan_width_hz` around each centre `C/wl` actually records.
+
+    Q and I are each averaged over the channel and the data point is their
+    ratio, so the model point is <P I>/<I> with P = q + iu the model's own
+    fractional polarization and I(nu) its Stokes I shape (models.stokes_I:
+    the spectral index alpha, or the two-component weights), integrated
+    with Gauss-Legendre nodes uniform in frequency (a flat bandpass): enough
+    of them for |phi| up to `phi_max` (see bw_nodes_needed; default: as many
+    as BW_NODES allow). The spectral pivot stays at the data's own lowest
+    centre frequency (models.pinned_nu_min), as for a point-sampled fit.
+
+    Passed as `chan` to weighted_residuals and everything that calls it;
+    chan=None evaluates the model at the channel centres instead."""
+
+    def __init__(self, wl, chan_width_hz, phi_max=None):
+        nu = C / np.asarray(wl, dtype=float)
+        width = np.abs(np.broadcast_to(np.asarray(chan_width_hz, dtype=float), nu.shape))
+        dl2_max = float(channel_dl2(nu, width).max())
+        n_nodes = BW_NODES if phi_max is None else bw_nodes_needed(phi_max, dl2_max)
+        x, w = np.polynomial.legendre.leggauss(n_nodes)
+        nodes = nu[:, None] + 0.5 * width[:, None] * x[None, :]
+        self.chan_width_hz = width.copy()
+        self.wl_nodes = (C / nodes).ravel()
+        self.weights = w / 2.0
+        self.shape = nodes.shape
+        self.nu_min = float(nu.min()) / 1e6  # MHz, models' nu_min convention
+        # Largest |phi| [rad/m^2] these nodes integrate accurately.
+        self.phi_max = (n_nodes - 16) / dl2_max if dl2_max > 0 else np.inf
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __call__(self, model, pars):
+        spec = MODELS[model]
+        with pinned_nu_min(self.nu_min):
+            P = np.asarray(model(self.wl_nodes, pars))
+        if spec.n_components > 1 or spec.indices('alpha'):
+            I = stokes_I(self.wl_nodes, spec.n_components, pars, nu_min=self.nu_min)
+        else:
+            I = np.ones_like(self.wl_nodes)
+        I = I.reshape(self.shape)
+        return ((P.reshape(self.shape) * I) @ self.weights) / (I @ self.weights)
+
+
+def channel_average(wl, chan_width_hz, phi_max=None):
+    """ChannelAverage for data at `wl` [m] with channel widths
+    `chan_width_hz` (scalar or per point), or None when there are none."""
+    if chan_width_hz is None:
+        return None
+    return ChannelAverage(wl, chan_width_hz, phi_max)
+
+
+def weighted_residuals(params, wl, y_obs, sigma, model, chan=None):
     """Real/imag residuals of `model(wl, params)` against complex q+i*u data
-    `y_obs`, whitened by the corresponding real/imag entries of `sigma`."""
-    y_model = model(wl, params)
+    `y_obs`, whitened by the corresponding real/imag entries of `sigma`.
+    With `chan` (a ChannelAverage for these same data points) the model is
+    averaged over each channel instead -- see ChannelAverage."""
+    y_model = model(wl, params) if chan is None else chan(model, params)
     dy = y_model - y_obs
     res_real = dy.real / (sigma.real + EPS)
     res_imag = dy.imag / (sigma.imag + EPS)
@@ -78,7 +164,7 @@ def from_cartesian(params, pX_pairs):
     return params
 
 
-def qu_fit(wl, q, q_err, u, u_err, model, param_init, bounds, fixed=None):
+def qu_fit(wl, q, q_err, u, u_err, model, param_init, bounds, fixed=None, chan=None):
     """Fit `model`'s parameters to fractional Stokes q=Q/I, u=U/I data via
     weighted nonlinear least squares.
 
@@ -95,6 +181,9 @@ def qu_fit(wl, q, q_err, u, u_err, model, param_init, bounds, fixed=None):
     (its corners reach p=p_max*sqrt(2)), but least_squares only needs a
     sane box, not a tight one, and this fully removes the EVPA boundary
     problem instead of just relocating it.
+
+    `chan` (optional ChannelAverage): model bandwidth depolarization, see
+    weighted_residuals.
 
     Returns (best_pars, result): `best_pars` is the full parameter list
     (fixed slots included, at their fixed value; reparametrized pairs
@@ -119,7 +208,7 @@ def qu_fit(wl, q, q_err, u, u_err, model, param_init, bounds, fixed=None):
 
     def residuals(free_vals, wl, y_obs, sigma, model):
         pars = from_cartesian(full_params(free_vals), pX_pairs)
-        return weighted_residuals(pars, wl, y_obs, sigma, model)
+        return weighted_residuals(pars, wl, y_obs, sigma, model, chan)
 
     param_init_cart = to_cartesian(param_init, pX_pairs)
     p0 = [param_init_cart[i] for i in free_idx]
@@ -143,14 +232,14 @@ def qu_fit(wl, q, q_err, u, u_err, model, param_init, bounds, fixed=None):
     return from_cartesian(full_params(result.x), pX_pairs), result
 
 
-def curve_statistics(pars, n_free, wl, q, q_err, u, u_err, model):
+def curve_statistics(pars, n_free, wl, q, q_err, u, u_err, model, chan=None):
     """chi-squared (raw, reduced), ln L, AIC/AICc/BIC of `model(wl, pars)`
     against q/u data, counting `n_free` free parameters -- see
     fit_statistics, which wraps this for a qu_fit() result. Also used by the
     Comparison tab's Stats button for curves that weren't fitted at all."""
     y_obs = np.asarray(q) + 1j * np.asarray(u)
     sigma = np.asarray(q_err) + 1j * np.asarray(u_err)
-    wres = weighted_residuals(pars, wl, y_obs, sigma, model)
+    wres = weighted_residuals(pars, wl, y_obs, sigma, model, chan)
     chi2 = float(np.sum(wres**2))
 
     n = 2 * len(wl)          # real+imag residuals count as separate data points
@@ -167,11 +256,11 @@ def curve_statistics(pars, n_free, wl, q, q_err, u, u_err, model):
         'chi2': chi2, 'dof': dof,
         'chi2_red': chi2 / dof if dof > 0 else float('nan'),
         'loglike': loglike, 'aic': aic, 'aicc': aicc, 'bic': bic,
-        'n_free': k, 'n_data': n,
+        'n_free': k, 'n_data': n, 'bw_depol': chan is not None,
     }
 
 
-def fit_statistics(best_pars, result, wl, q, q_err, u, u_err, model):
+def fit_statistics(best_pars, result, wl, q, q_err, u, u_err, model, chan=None):
     """Goodness-of-fit summary for a qu_fit() result: chi-squared (raw,
     reduced), the Gaussian log-likelihood of the whitened q/u residuals,
     AIC/AICc/BIC, and the optimizer's own convergence report.
@@ -185,7 +274,7 @@ def fit_statistics(best_pars, result, wl, q, q_err, u, u_err, model):
     phi/dphi alias soft priors -- those regularize MultiNest's sampling,
     not this least-squares objective.
     """
-    stats = curve_statistics(best_pars, len(result.x), wl, q, q_err, u, u_err, model)
+    stats = curve_statistics(best_pars, len(result.x), wl, q, q_err, u, u_err, model, chan)
     # n_free: free (non-fixed) parameters actually optimized
     stats.update(converged=bool(result.success), nfev=int(result.nfev))
     return stats
@@ -567,12 +656,12 @@ def log_norm_const(sigma_complex):
     return np.sum(np.log(2 * np.pi * sigma_real * sigma_imag))
 
 
-def bayesian_loglike(model, pars, wl, y, y_errs):
+def bayesian_loglike(model, pars, wl, y, y_errs, chan=None):
     """Plain Gaussian QU log-likelihood of `model(wl, pars)` against
     complex data `y` (=q+i*u) with complex errors `y_errs` -- the same
     likelihood multinest_fit()'s own loglike() optimizes, so this is what
     best_family() uses to score each candidate mode-family's winner."""
-    wres = weighted_residuals(pars, wl, y, y_errs, model)
+    wres = weighted_residuals(pars, wl, y, y_errs, model, chan)
     return -0.5 * float(np.sum(wres ** 2)) - float(log_norm_const(y_errs))
 
 
@@ -836,16 +925,17 @@ def union_find_merge(modes, threshold, id_idx, kinds, perms=None):
     return list(groups.values())
 
 
-def family_chi2(model, pars, wl, y, y_errs, ndim):
+def family_chi2(model, pars, wl, y, y_errs, ndim, chan=None):
     """Reduced chi2 of `model(wl, pars)` (`pars` full-length) against
     complex data `y` (= q + i u) with complex errors `y_errs`. `ndim` is
     the number of actually-sampled (non-spectral) parameters, not
     `len(pars)` -- the spectral alpha/eps slots in `pars` were fixed by
     the least-squares pre-fit, not fit here, so they don't count against
-    degrees of freedom."""
-    resid = np.abs(model(wl, pars) - y)
+    degrees of freedom. q and u residuals are whitened by their own
+    errors (weighted_residuals), as in the likelihood: dividing |dy| by
+    |sigma_q + i sigma_u| would put 2 sigma^2 under each pair and halve chi2."""
     dof = 2 * len(wl) - ndim
-    return float(np.sum((resid / np.abs(y_errs)) ** 2) / dof)
+    return float(np.sum(weighted_residuals(pars, wl, y, y_errs, model, chan) ** 2) / dof)
 
 
 def cube_order(kinds_pol):
@@ -951,7 +1041,8 @@ def filter_fd_lines(fd_num, block_substrings, hold_substrings=()):
 
 
 def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
-                  idx_pol, order_cube, threshold=2.0, prob=0.68, degenerate_pair=None, param_scale=None):
+                  idx_pol, order_cube, threshold=2.0, prob=0.68, degenerate_pair=None, param_scale=None,
+                  chan=None):
     """Identify the raw-MultiNest-mode family for `model`'s already-
     completed run at `outputfiles_basename` (matching multinest_fit()'s
     own outputfiles_basename convention), and return (pooled_samples,
@@ -1025,11 +1116,11 @@ def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
         modes.append(mode_summary(pars_pol, weight, logz, kinds_pol, rng))
 
     return best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
-                                  threshold=threshold, prob=prob, degenerate_pair=degenerate_pair)
+                                  threshold=threshold, prob=prob, degenerate_pair=degenerate_pair, chan=chan)
 
 
 def best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
-                           threshold=2.0, prob=0.68, degenerate_pair=None):
+                           threshold=2.0, prob=0.68, degenerate_pair=None, chan=None):
     """The sampler-independent half of best_family(): group already-built
     raw `modes` (mode_summary() dicts, pol_idx-local column order, each with
     its own local log-evidence under 'logz') into families, pool each
@@ -1084,13 +1175,13 @@ def best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
                 errs[0, j] = elo
                 errs[1, j] = ehi
 
-        chi2 = family_chi2(model, expand(pars), wl, y, y_errs, ndim)
+        chi2 = family_chi2(model, expand(pars), wl, y, y_errs, ndim, chan)
         candidates.append(dict(pooled_samples=pooled_samples, pars=pars, errs=errs,
                                 evidence_share=share, chi2=chi2, evidence_lnZ=float(lz)))
 
     eligible = [c for c in candidates if c['evidence_share'] >= MIN_FAMILY_EVIDENCE_SHARE] or candidates
     for c in eligible:
-        c['lnZ'] = float(bayesian_loglike(model, expand(c['pars']), wl, y, y_errs))
+        c['lnZ'] = float(bayesian_loglike(model, expand(c['pars']), wl, y, y_errs, chan))
 
     best = max(eligible, key=lambda c: c['lnZ'])
     others = sorted((c for c in candidates if c is not best),
@@ -1144,7 +1235,7 @@ def cube_to_value(kind, u_, kind_bounds):
 def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                    outputfiles_basename, n_live_points=400,
                    sampling_efficiency=0.2, evidence_tolerance=0.5,
-                   progress_callback=None, n_iter_before_update=100):
+                   progress_callback=None, n_iter_before_update=100, chan=None):
     """Fit `model` to fractional Stokes q=Q/I, u=U/I data via MultiNest
     nested sampling with multimodal mode-finding enabled, then pick the
     winning mode-family (see best_family()) as the reported point
@@ -1181,6 +1272,10 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     complete" for nested sampling ahead of time (it runs to an
     evidence-convergence criterion, not a fixed iteration budget), so this
     is the closest thing to progress available to report.
+
+    `chan` (optional ChannelAverage for these data points): model each
+    point as the channel average of the model -- bandwidth depolarization,
+    see ChannelAverage. None evaluates the model at the channel centres.
 
     Returns (best_pars, errs, info): `best_pars`/`errs` are full-length
     (spectral slots filled from `spectral_pars`, errs=(0,0) there); `info`
@@ -1219,7 +1314,7 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
             m_pars[i] = v
         for i, v in spectral_pars.items():
             m_pars[i] = v
-        wres = weighted_residuals(m_pars, wl, y, y_errs, model)
+        wres = weighted_residuals(m_pars, wl, y, y_errs, model, chan)
         return -0.5 * float(np.sum(wres ** 2)) - float(log_norm_const(y_errs))
 
     def _dump(*args):
@@ -1257,9 +1352,10 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     # work on a run with many samples, all thrown away below.
     stats = analyzer.get_mode_stats()
 
-    best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol, order_cube)
+    best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol, order_cube,
+                                       chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
-                             stats['global evidence'], stats['global evidence error'], 2 * len(wl))
+                             stats['global evidence'], stats['global evidence error'], 2 * len(wl), chan)
 
 
 def expand_pars_errs(ndim_full, pol_idx, pol_pars, pol_errs, spectral_pars):
@@ -1284,7 +1380,7 @@ def expand_pars_errs(ndim_full, pol_idx, pol_pars, pol_errs, spectral_pars):
 
 
 def assemble_result(spec, pol_idx, spectral_pars, best_family_result,
-                      global_evidence, global_evidence_err, n_data):
+                      global_evidence, global_evidence_err, n_data, chan=None):
     """Scatter best_family()'s pol_idx-local result back into full-length
     `best_pars`/`errs` (spectral slots filled from `spectral_pars`,
     errs=(0,0) there) and build the `info` dict multinest_fit() and
@@ -1333,12 +1429,16 @@ def assemble_result(spec, pol_idx, spectral_pars, best_family_result,
         # least-squares fit's AIC/BIC for the same data and model.
         chi2=chi2, dof=dof, chi2_red=winner_chi2, loglike=winner_lnZ,
         aic=aic, aicc=aicc, bic=bic, n_free=n_free, n_data=n_data,
+        # Whether the likelihood modelled bandwidth depolarization (`chan`,
+        # see ChannelAverage), and the channel widths [Hz] it used.
+        bw_depol=chan is not None,
+        chan_width_hz=None if chan is None else chan.chan_width_hz,
     )
     return best_pars, errs, info
 
 
 def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_basename,
-                        sampled_idx=None, degenerate_pair=None, param_scale=None):
+                        sampled_idx=None, degenerate_pair=None, param_scale=None, chan=None):
     """Re-run best_family()'s mode-family clustering against an already-
     completed MultiNest run at `outputfiles_basename` -- no sampling, just
     re-reads that run's own output files -- for the Sampling tab's "Load
@@ -1393,9 +1493,9 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
     stats = analyzer.get_mode_stats()
 
     best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol, order_cube,
-                                       degenerate_pair=degenerate_pair, param_scale=param_scale)
+                                       degenerate_pair=degenerate_pair, param_scale=param_scale, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
-                             stats['global evidence'], stats['global evidence error'], 2 * len(wl))
+                             stats['global evidence'], stats['global evidence error'], 2 * len(wl), chan)
 
 
 # ── dynesty backend ───────────────────────────────────────────────────────────
@@ -1511,7 +1611,7 @@ def dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cu
 def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                 outputfiles_basename, nlive_init=None,
                 nlive_batch=None, pfrac=DYNESTY_DEFAULTS['pfrac'],
-                dlogz=DYNESTY_DEFAULTS['dlogz'], progress_callback=None, seed=None):
+                dlogz=DYNESTY_DEFAULTS['dlogz'], progress_callback=None, seed=None, slices=None, chan=None):
     """Fit `model` to fractional Stokes q=Q/I, u=U/I data via dynesty's
     Dynamic Nested Sampling, then pick the winning mode-family (see
     best_family_from_modes()) as the reported point estimate. Same inputs
@@ -1523,6 +1623,11 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     dynesty's own 'auto' choice is uniform sampling below 10 dimensions, which
     on multi-component models wastes nearly all its time on proposals outside
     the unit cube and may not converge in any practical time.
+
+    `slices` is the number of slice steps per new point; None (default):
+    10 + ndim. dynesty's own 3 + ndim gives too-correlated points here: the
+    posteriors come out right but ln Z scatters by several times its reported
+    error between runs, with a tail to low values (polvista_test/consistency).
 
     Sampling hyper-parameters (everything else is dynesty's own default:
     multi-ellipsoid bounds, a single process):
@@ -1583,7 +1688,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
             m_pars[i] = v
         for i, v in spectral_pars.items():
             m_pars[i] = v
-        wres = weighted_residuals(m_pars, wl, y, y_errs, model)
+        wres = weighted_residuals(m_pars, wl, y, y_errs, model, chan)
         ll = -0.5 * float(np.sum(wres ** 2)) - norm_const
         return ll if np.isfinite(ll) else -np.inf
 
@@ -1607,6 +1712,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     sampler = dynesty.DynamicNestedSampler(
         loglike, prior_transform, ndim, nlive=nlive_init, sample='rslice',
+        slices=10 + ndim if slices is None else slices,
         periodic=periodic_dims(kinds_cube) or None,
         rstate=np.random.default_rng(seed))
     sampler.run_nested(
@@ -1623,13 +1729,13 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     modes = dynesty_modes(res.samples, res.samples_u, res.logwt, global_logz, idx_pol, order_cube,
                           kinds_cube, kinds_pol, np.random.default_rng(42))
-    best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol)
+    best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
-                           global_logz, global_logz_err, 2 * len(wl))
+                           global_logz, global_logz_err, 2 * len(wl), chan)
 
 
 def load_previous_dynesty_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_basename,
-                              sampled_idx=None, degenerate_pair=None, param_scale=None):
+                              sampled_idx=None, degenerate_pair=None, param_scale=None, chan=None):
     """dynesty's counterpart of load_previous_run(): re-cluster an already-
     completed dynesty_fit() run from the weighted samples it saved at
     `outputfiles_basename + DYNESTY_SAMPLES_FILE`, with no sampling. Same
@@ -1654,9 +1760,9 @@ def load_previous_dynesty_run(wl, q, q_err, u, u_err, model, spectral_pars, outp
     modes = dynesty_modes(saved['samples'], saved['samples_u'], saved['logwt'], global_logz, idx_pol,
                           order_cube, kinds_cube, kinds_pol, np.random.default_rng(42), param_scale=param_scale)
     best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
-                                                degenerate_pair=degenerate_pair)
+                                                degenerate_pair=degenerate_pair, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
-                           global_logz, global_logz_err, 2 * len(wl))
+                           global_logz, global_logz_err, 2 * len(wl), chan)
 
 
 # ── Nested-sampling backend selection ───────────────────────────────────────────

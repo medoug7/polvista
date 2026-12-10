@@ -83,9 +83,9 @@ from polvista.models import (
     SCREENS, DEFAULT_SCREEN, get_composite, is_composite, get_model_by_name, LEGACY_MODELS, legacy_dphi_scale)
 from polvista.build_model import CustomModel
 from polvista.fitting import (
-    qu_fit, estimate_alpha, estimate_spectral_shape, estimate_shape_2comp, fit_statistics,
+    qu_fit, bw_depol_phi50, estimate_alpha, estimate_spectral_shape, estimate_shape_2comp, fit_statistics,
     multinest_fit, load_previous_run, curve_statistics, expand_pars_errs,
-    available_backends, default_backend, BACKEND_LABELS)
+    available_backends, default_backend, BACKEND_LABELS, channel_average)
 from polvista.latex_stuff import latex_pixmap, fit_equation_pixmap, TexViewerDialog, comparison_tex_table
 from polvista.widgets import (
     ValueLineEdit, NUMBER_RE, SLIDER_STEPS, UNITS, WIDEST_UNIT, ModelPlot, StokesPlot, RMSynthPlot,
@@ -100,7 +100,7 @@ from polvista.rm_synthesis import compute_faraday_spectrum, phi_axis_half_width,
 # much heavier install than the rest of polvista's requirements, so the app
 # must still run with plain least-squares fitting when neither is present.
 # The Sampling tab is always built (see MainWindow), showing the options of
-# whichever backend is selected (Preferences > Nested sampling; at startup
+# whichever backend is selected (Preferences > Fitting; at startup
 # dynesty if it's installed, else MultiNest -- see fitting.default_backend).
 # fitting.py only imports either package lazily, inside dynesty_fit/
 # multinest_fit/load_previous_*run themselves, and sampling.py turns a failure
@@ -256,6 +256,19 @@ def freq_unit_hz_multiplier(header):
     return 1.0
 
 
+def find_bandwidth_column(fieldnames):
+    """Optional per-point channel-width column: the bandwidth each data
+    point was averaged over (e.g. 'Bandwidth [Hz]', 'chan_width_ghz',
+    'dnu'), recognized by name prefix; its unit is read from the header like
+    the frequency column's (freq_unit_hz_multiplier). None if absent."""
+    for fn in fieldnames:
+        key = fn.strip().casefold()
+        if key.startswith(('bandwidth', 'bw', 'chan_width', 'channel_width', 'channel width',
+                           'chanwidth', 'dnu', 'delta_nu', 'Δν')):
+            return fn
+    return None
+
+
 def find_error_column(fieldnames, base):
     """Optional per-sample error column for Stokes column `base` ('i'/'q'/'u'),
     recognized under any of the common naming conventions."""
@@ -265,8 +278,9 @@ def find_error_column(fieldnames, base):
 
 def load_vapola_csv(path):
     """Parse a Stokes I/Q/U-vs-frequency CSV into (freq [Hz], I, Q, U,
-    I_err, Q_err, U_err), sorted by frequency -- error arrays are None
-    where the CSV has no matching column. Raises ValueError on a missing
+    I_err, Q_err, U_err, chan_width [Hz]), sorted by frequency -- error
+    arrays (and chan_width, see find_bandwidth_column) are None where the
+    CSV has no matching column. Raises ValueError on a missing
     required column or an empty file. Shared by load_data_action and
     sampling.SamplingMixin's own qu_fit.py sample import
     (_load_qu_fit_samples)."""
@@ -282,6 +296,7 @@ def load_vapola_csv(path):
         i_err_col = find_error_column(fieldnames, 'i')
         q_err_col = find_error_column(fieldnames, 'q')
         u_err_col = find_error_column(fieldnames, 'u')
+        bw_col = find_bandwidth_column(fieldnames)
         rows = list(reader)
     if not rows:
         raise ValueError('CSV has no data rows.')
@@ -293,6 +308,8 @@ def load_vapola_csv(path):
     I_err = np.array([float(r[i_err_col]) for r in rows]) if i_err_col else None
     Q_err = np.array([float(r[q_err_col]) for r in rows]) if q_err_col else None
     U_err = np.array([float(r[u_err_col]) for r in rows]) if u_err_col else None
+    chan_width = (np.abs([float(r[bw_col]) for r in rows]) * freq_unit_hz_multiplier(bw_col)
+                  if bw_col else None)
 
     order = np.argsort(freq)
     freq, I, Q, U = freq[order], I[order], Q[order], U[order]
@@ -302,7 +319,9 @@ def load_vapola_csv(path):
         Q_err = Q_err[order]
     if U_err is not None:
         U_err = U_err[order]
-    return freq, I, Q, U, I_err, Q_err, U_err
+    if chan_width is not None:
+        chan_width = chan_width[order]
+    return freq, I, Q, U, I_err, Q_err, U_err, chan_width
 
 
 def fractional_qu(freq, I, Q, U, I_err, Q_err, U_err):
@@ -690,27 +709,6 @@ class PreferencesDialog(QDialog):
         bands_row.addWidget(alpha_spin)
         layout.addWidget(bands_box)
 
-        # Which nested sampler the Sampling tab runs (not a figure
-        # preference: Restore leaves it alone). A package that isn't
-        # installed is greyed out.
-        sampler_box = QGroupBox('Nested sampling')
-        sampler_row = QHBoxLayout(sampler_box)
-        self.backend_group = QButtonGroup(self)
-        self.backend_buttons = {}
-        for name in ('dynesty', 'multinest'):
-            button = QRadioButton(BACKEND_LABELS[name])
-            installed = main.sampling_backends[name]
-            button.setEnabled(installed)
-            button.setToolTip(f'Use {BACKEND_LABELS[name]} for the Sampling tab.' if installed
-                              else f'{BACKEND_LABELS[name]} is not installed.')
-            button.toggled.connect(lambda on, n=name: on and self.main.set_sampling_backend(n))
-            self.backend_group.addButton(button)
-            sampler_row.addWidget(button)
-            self.backend_buttons[name] = button
-        sampler_row.addStretch(1)
-        layout.addWidget(sampler_box)
-        self.refresh_backend()
-
         restore_button = QPushButton('Restore')
         restore_button.setToolTip('Reset every figure preference to its default.')
         restore_button.clicked.connect(self.restore_defaults)
@@ -758,15 +756,6 @@ class PreferencesDialog(QDialog):
         self._register(key, button, lambda v: button.setStyleSheet(f"background-color: {v};"))
         return button
 
-    def refresh_backend(self):
-        """Tick the radio button of the backend currently in use, without
-        re-triggering set_sampling_backend."""
-        for button in self.backend_buttons.values():
-            button.blockSignals(True)
-        self.backend_buttons[self.main.sampling_backend].setChecked(True)
-        for button in self.backend_buttons.values():
-            button.blockSignals(False)
-
     def refresh_widgets(self):
         for key, refresh in self._refreshers.items():
             refresh(PLOT_PREFS[key])
@@ -774,6 +763,108 @@ class PreferencesDialog(QDialog):
     def restore_defaults(self):
         self.main.apply_plot_preferences(**DEFAULT_PLOT_PREFS)
         self.refresh_widgets()
+
+
+BW_DEPOL_TIP = (
+    'Bandwidth depolarization: each data point is the average of Q, U and I over a\n'
+    'channel (or a whole spectral window averaged to one channel). With a large\n'
+    'rotation measure the EVPA turns across that channel, so the averaged\n'
+    'polarization is lower than at the channel centre -- by sinc(RM Δλ²) for a\n'
+    'single Faraday screen, Δλ² being the channel\'s width in λ².\n\n'
+    'Unless Off, every fit (Fit!, Sampling, Comparison statistics) compares each\n'
+    'data point with the model averaged over its channel, <P·I>/<I> (flat\n'
+    'bandpass), so the fitted parameters describe the source itself.')
+BW_MODE_TIPS = {
+    'auto': ('Channel widths from the loaded CSV\'s bandwidth column (e.g. "Bandwidth [Hz]").\n'
+             'Without one, every channel/SPW is assumed as wide as the separation between\n'
+             'the first two -- right for contiguous channels, not for spectral windows with\n'
+             'gaps between them.'),
+    'standard': 'The same bandwidth (MHz) for every channel/SPW of the loaded data.',
+    'off': 'No channel averaging: the model is evaluated at the channel centres.',
+}
+BW_LIMITS_TIP = (
+    'With a bandwidth column (Auto) or a Standard bandwidth, the Sampling tab\'s\n'
+    'φ and σ_φ upper bounds are set to φ₅₀ = √3/δλ²: the Faraday depth at which the\n'
+    'most depolarized channel (the widest in λ²) has lost half its polarized signal\n'
+    '(Brentjens & de Bruyn 2005, eq. 15; RM-Tools\' default φ_max).')
+
+
+class FittingPreferencesDialog(QDialog):
+    """Preferences > Fitting: which nested sampler the Sampling tab runs, and
+    how fits treat bandwidth depolarization (MainWindow.bw_mode)."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle('Fitting preferences')
+        layout = QVBoxLayout(self)
+
+        # A package that isn't installed is greyed out.
+        sampler_box = QGroupBox('Nested sampling')
+        sampler_row = QHBoxLayout(sampler_box)
+        self.backend_group = QButtonGroup(self)
+        self.backend_buttons = {}
+        for name in ('dynesty', 'multinest'):
+            button = QRadioButton(BACKEND_LABELS[name])
+            installed = main.sampling_backends[name]
+            button.setEnabled(installed)
+            button.setToolTip(f'Use {BACKEND_LABELS[name]} for the Sampling tab.' if installed
+                              else f'{BACKEND_LABELS[name]} is not installed.')
+            button.toggled.connect(lambda on, n=name: on and self.main.set_sampling_backend(n))
+            self.backend_group.addButton(button)
+            sampler_row.addWidget(button)
+            self.backend_buttons[name] = button
+        sampler_row.addStretch(1)
+        layout.addWidget(sampler_box)
+
+        bw_box = QGroupBox('Bandwidth depolarization')
+        bw_box.setToolTip(BW_DEPOL_TIP + '\n\n' + BW_LIMITS_TIP)
+        bw_row = QHBoxLayout(bw_box)
+        self.bw_group = QButtonGroup(self)
+        self.bw_buttons = {}
+        self.bw_spin = QDoubleSpinBox()
+        self.bw_spin.setRange(0.001, 1e6)
+        self.bw_spin.setDecimals(3)
+        self.bw_spin.setSuffix(' MHz')
+        self.bw_spin.setToolTip(BW_MODE_TIPS['standard'])
+        self.bw_spin.valueChanged.connect(self.main.set_bw_standard_mhz)
+        for mode, text in (('auto', 'Auto'), ('standard', 'Standard'), ('off', 'Off')):
+            button = QRadioButton(text)
+            button.setToolTip(BW_MODE_TIPS[mode])
+            button.toggled.connect(lambda on, m=mode: on and self.main.set_bw_mode(m))
+            self.bw_group.addButton(button)
+            bw_row.addWidget(button)
+            if mode == 'standard':
+                bw_row.addWidget(self.bw_spin)
+            self.bw_buttons[mode] = button
+        bw_row.addStretch(1)
+        layout.addWidget(bw_box)
+
+        ok_button = QPushButton('Ok')
+        ok_button.setDefault(True)
+        ok_button.clicked.connect(self.accept)
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        bottom.addWidget(ok_button)
+        layout.addLayout(bottom)
+
+        self.refresh()
+        self.setFixedSize(self.sizeHint())
+
+    def refresh(self):
+        """Show the current settings without re-triggering their setters."""
+        for button in self.backend_buttons.values():
+            button.blockSignals(True)
+        self.backend_buttons[self.main.sampling_backend].setChecked(True)
+        for button in self.backend_buttons.values():
+            button.blockSignals(False)
+        for widget in (*self.bw_buttons.values(), self.bw_spin):
+            widget.blockSignals(True)
+        self.bw_buttons[self.main.bw_mode].setChecked(True)
+        self.bw_spin.setValue(self.main.bw_standard_mhz)
+        self.bw_spin.setEnabled(self.main.bw_mode == 'standard')
+        for widget in (*self.bw_buttons.values(), self.bw_spin):
+            widget.blockSignals(False)
 
 
 class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
@@ -794,6 +885,14 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self._next_curve_id = 0
         self.fit_data = None  # (wl, q, q_err, u, u_err, freq, I) from the Load Data... button, or None
         self.data_nu_min = None  # [MHz] loaded data's own nu_min, set by Fitting -- see run_fit
+        self.data_chan_width = None  # [Hz] per point, from the loaded CSV's bandwidth column, or None
+        # Preferences > Fitting > Bandwidth depolarization: 'auto' (CSV
+        # bandwidth column, else the first two channels' separation),
+        # 'standard' (bw_standard_mhz for every channel) or 'off' -- see
+        # fit_channel_widths.
+        self.bw_mode = 'auto'
+        self.bw_standard_mhz = 1875.0  # one ALMA spectral window
+        self.bw_limits_applied = False  # Sampling-tab phi/dphi bounds set by apply_bw_prior_limits
 
         # Which source the RM-synth tab's currently plotted Faraday
         # spectrum (if any) was synthesized from -- 'model'/'data'/
@@ -1968,7 +2067,8 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
     def curve_stats_vs_data(self, curve):
         wl, q, q_err, u, u_err, _freq, _I = self.fit_data
         with spectral_state(curve['spectral']):
-            return curve_statistics(curve['pars'], curve['n_free'], wl, q, q_err, u, u_err, curve['func'])
+            chan = self.fit_channels(self.phi_reach(MODELS[curve['func']], curve['pars']))
+            return curve_statistics(curve['pars'], curve['n_free'], wl, q, q_err, u, u_err, curve['func'], chan)
 
     @staticmethod
     def format_curve_stats(stats):
@@ -2111,15 +2211,84 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
 
     def set_sampling_backend(self, name):
         """Switch the Sampling tab to `name` ('dynesty' or 'multinest'), as
-        picked in Preferences > Nested sampling. Ignored for a package that
+        picked in Preferences > Fitting. Ignored for a package that
         isn't installed. A fit already running keeps the backend it started
         with."""
         if name not in BACKEND_LABELS or not self.sampling_backends[name] or name == self.sampling_backend:
             return
         self.sampling_backend = name
         self.apply_sampling_backend()
-        if getattr(self, 'preferences_dialog', None) is not None:
-            self.preferences_dialog.refresh_backend()
+        if getattr(self, 'fitting_prefs_dialog', None) is not None:
+            self.fitting_prefs_dialog.refresh()
+
+    def set_bw_mode(self, mode):
+        """Preferences > Fitting's Bandwidth depolarization choice ('auto',
+        'standard' or 'off'). Re-evaluates the Comparison tab's statistics
+        and the Sampling tab's phi/dphi bounds under the new setting."""
+        self.bw_mode = mode
+        self.on_bw_setting_changed()
+
+    def set_bw_standard_mhz(self, mhz):
+        self.bw_standard_mhz = float(mhz)
+        if self.bw_mode == 'standard':
+            self.on_bw_setting_changed()
+
+    def on_bw_setting_changed(self):
+        if getattr(self, 'fitting_prefs_dialog', None) is not None:
+            self.fitting_prefs_dialog.refresh()
+        if self.fit_data is not None:
+            self.reset_curve_stats()
+        self.apply_bw_prior_limits()
+
+    def fit_channel_widths(self):
+        """Channel widths [Hz] of the loaded data's points under the current
+        Bandwidth depolarization setting, or None for no channel averaging."""
+        if self.fit_data is None or self.bw_mode == 'off':
+            return None
+        freq = self.fit_data[5]
+        if self.bw_mode == 'standard':
+            return np.full(len(freq), self.bw_standard_mhz * 1e6)
+        if self.data_chan_width is not None:
+            return self.data_chan_width
+        if len(freq) < 2:
+            return None
+        return np.full(len(freq), abs(freq[1] - freq[0]))  # freq is sorted
+
+    def bw_limit_widths(self):
+        """Channel widths the Sampling tab's phi/dphi bounds are derived from
+        (apply_bw_prior_limits): only ones actually known -- a bandwidth
+        column or a Standard bandwidth, not Auto's channel-separation guess."""
+        if self.fit_data is None or self.bw_mode == 'off':
+            return None
+        if self.bw_mode == 'standard':
+            return self.fit_channel_widths()
+        return self.data_chan_width
+
+    def fit_channels(self, phi_max=None):
+        """ChannelAverage for the loaded data (fitting.ChannelAverage: model
+        each point averaged over its own channel), accurate for |phi| up to
+        `phi_max` [rad/m^2], or None to fit at the channel centres."""
+        widths = self.fit_channel_widths()
+        if widths is None:
+            return None
+        return channel_average(self.fit_data[0], widths, phi_max)
+
+    @staticmethod
+    def phi_reach(spec, values):
+        """Largest Faraday depth [rad/m^2] a model reaches for parameter
+        `values` (or bounds): max |phi| plus max sigma_phi -- how far
+        fit_channels' nodes must stay accurate."""
+        phis = [abs(v) for p, v in zip(spec.params, values) if p.kind == 'phi']
+        dphis = [abs(v) for p, v in zip(spec.params, values) if p.kind == 'dphi']
+        return max(phis, default=0.0) + max(dphis, default=0.0)
+
+    def show_fitting_preferences(self):
+        if getattr(self, 'fitting_prefs_dialog', None) is None:
+            self.fitting_prefs_dialog = FittingPreferencesDialog(self)
+        self.fitting_prefs_dialog.refresh()
+        self.fitting_prefs_dialog.show()
+        self.fitting_prefs_dialog.raise_()
+        self.fitting_prefs_dialog.activateWindow()
 
     def show_preferences(self):
         if getattr(self, 'preferences_dialog', None) is None:
@@ -2562,6 +2731,9 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         figure_prefs_action = QAction('Figures...', self)
         figure_prefs_action.triggered.connect(self.show_preferences)
         preferences_menu.addAction(figure_prefs_action)
+        fitting_prefs_action = QAction('Fitting...', self)
+        fitting_prefs_action.triggered.connect(self.show_fitting_preferences)
+        preferences_menu.addAction(fitting_prefs_action)
 
         help_menu = menubar.addMenu('&Help')
         complex_pol_action = QAction('Complex polarization', self)
@@ -2633,6 +2805,8 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self.auto_title = None
         had_data = self.fit_data is not None
         self.fit_data = None
+        self.data_chan_width = None
+        self.apply_bw_prior_limits()
         if had_data:  # repeated clicks with nothing loaded shouldn't rebuild (flicker) the Comparison rows
             self.reset_curve_stats()
         self.data_nu_min = None
@@ -2802,7 +2976,9 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         hi = [sl.bounds()[1] for sl in self.sliders]
 
         try:
-            best_pars, result = qu_fit(wl, q, q_err, u, u_err, func, pars, (lo, hi), fixed=fixed)
+            reach = max(self.phi_reach(spec, lo), self.phi_reach(spec, hi))
+            chan = self.fit_channels(reach)
+            best_pars, result = qu_fit(wl, q, q_err, u, u_err, func, pars, (lo, hi), fixed=fixed, chan=chan)
         except Exception as e:
             traceback.print_exc()
             QMessageBox.warning(self, 'Fitting', f'Fit failed:\n{e}')
@@ -2812,7 +2988,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         for sl, val in zip(self.sliders, best_pars):
             sl.set_value(val)
 
-        stats = fit_statistics(best_pars, result, wl, q, q_err, u, u_err, func)
+        stats = fit_statistics(best_pars, result, wl, q, q_err, u, u_err, func, chan)
         return best_pars, stats
 
     def run_lsq_fit(self):
@@ -2834,7 +3010,8 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
             f"ln L = {stats['loglike']:.4g}\n"
             f"AIC = {stats['aic']:.4g}   AICc = {aicc}\n"
             f"BIC = {stats['bic']:.4g}\n"
-            f"converged: {conv}  ({stats['nfev']} evals)")
+            f"converged: {conv}  ({stats['nfev']} evals)"
+            + ("\nbandwidth depolarization modelled" if stats.get('bw_depol') else ''))
 
 
     def save_model_action(self):
@@ -3092,7 +3269,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         if not path:
             return
         try:
-            freq, I, Q, U, I_err, Q_err, U_err = load_vapola_csv(path)
+            freq, I, Q, U, I_err, Q_err, U_err, chan_width = load_vapola_csv(path)
         except (OSError, ValueError, KeyError) as e:
             QMessageBox.warning(self, 'Load Data', f'Could not load data file:\n{e}')
             return
@@ -3152,7 +3329,9 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         # the user clicks Fitting.
         wl, q, q_err, u, u_err = fractional_qu(freq, I, Q, U, I_err, Q_err, U_err)
         self.fit_data = (wl, q, q_err, u, u_err, freq, I)
+        self.data_chan_width = chan_width
         self.reset_curve_stats()
+        self.apply_bw_prior_limits()
         self.fit_button.setEnabled(True)
         self.rmsynth_data_button.setEnabled(True)
 
