@@ -7,8 +7,8 @@ Reproduces what the Sampling tab's Fit! button does, with its defaults:
      the weighted two-component models) -- held fixed while sampling;
   2. fitting.multinest_fit() over every p/X/phi/dphi/scale parameter with
      p in [0, 30 %], X over its full period, phi/sigma_phi log-uniform in
-     log10 [0, 6.7] (sign of phi drawn separately), n_live_points from the
-     model's registered preset, sampling efficiency 0.2, evidence tol 0.5;
+     log10 [-2, 6.7] / [0, 6.7] (sign of phi drawn separately),
+     n_live_points from the model's registered preset, sampling efficiency 0.2, evidence tol 0.5;
   3. mode-family clustering to pick the winning family (done inside
      multinest_fit).
 
@@ -36,7 +36,7 @@ import matplotlib.pyplot as plt
 from polvista.app import load_vapola_csv, fractional_qu, fixed_epsilons
 from polvista.models import MODELS, get_model_by_name
 from polvista.fitting import estimate_alpha, multinest_fit, circular_median_pctl
-from polvista.sampling import (SAMPLING_P_DEFAULT, SAMPLING_LOG_RANGE, render_corner_figure,
+from polvista.sampling import (SAMPLING_P_DEFAULT, SAMPLING_LOG_RANGES, render_corner_figure,
                                CORNER_SAVE_DPI)
 
 DEFAULT_OUTDIR = Path(__file__).resolve().parent.parent / 'polvista_test' / 'Pasetto_2018'
@@ -70,7 +70,7 @@ def fit_one(csv, args):
         if p.kind == 'p':
             kind_bounds['p'] = (SAMPLING_P_DEFAULT[0] / 100, SAMPLING_P_DEFAULT[1] / 100)
         elif p.kind in ('phi', 'dphi'):
-            kind_bounds[p.kind] = (*SAMPLING_LOG_RANGE, True)
+            kind_bounds[p.kind] = (*SAMPLING_LOG_RANGES[p.kind], True)
         else:
             kind_bounds[p.kind] = (lo[i], hi[i])
 

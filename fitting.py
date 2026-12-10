@@ -13,9 +13,10 @@ seam at the boundary that coincides with exactly where posterior/likelihood
 mass tends to sit (near +-90 deg). A bounded optimizer can get stuck hard
 against that edge instead of continuing "around" it. `qu_fit.py`'s MultiNest
 pipeline sidesteps the analogous problem for its nested-sampling prior by
-moving the unit-cube's own seam away from +-pi/2 (see its `x_from_cube()`).
-`least_squares` has no unit cube to reparametrize, so the fix here is
-different in mechanism but the same idea applied one level up: for each
+declaring every X dimension periodic to the sampler itself (MultiNest's
+`wrapped_params`, dynesty's `periodic`), so the unit cube has no seam there
+at all (see `x_from_cube()`). `least_squares` has no such option, so the fix
+here is different in mechanism but the same idea: for each
 free (p, X) pair -- amplitude and EVPA always appear together in every model
 here -- the optimizer is handed the unconstrained Cartesian pair
 (a, b) = (p*cos(2X), p*sin(2X)) instead, i.e. it fits the complex amplitude
@@ -382,8 +383,8 @@ def estimate_shape_2comp(freq, I, eps, nu0_1_init, nu0_2_init, alpha_init,
 
 # ── Bayesian (MultiNest) fitting ─────────────────────────────────────────────
 # Ported, down-scoped from ~/Downloads/pipe/qu_fit.py's MultiNest pipeline:
-# the unit-cube prior reparametrization (X's domain seam moved off +-pi/2,
-# phi/dphi optionally log-uniform), the pymultinest.run() call itself, and
+# the unit-cube prior (X periodic to the sampler, phi/dphi optionally
+# log-uniform), the pymultinest.run() call itself, and
 # post-sampling mode-family clustering (union-find over raw MultiNest modes,
 # picking the family whose own marginal-median point best explains the
 # data). Deliberately dropped relative to that pipeline: the phi/dphi
@@ -581,9 +582,9 @@ def bayesian_loglike(model, pars, wl, y, y_errs):
 # posterior mass sits near +-90 deg, that coincides with the sampler's own hard
 # box edge, and MultiNest's ellipsoidal clustering sees the two sides of the
 # wrap as maximally far apart -- producing a mode truncated/inflated hard
-# against the boundary. x_from_cube() (below) fixes the draw itself; these
-# three provide circular-safe distance/median/percentile statistics for
-# consuming the resulting samples.
+# against the boundary. Declaring X periodic to the sampler (x_from_cube(),
+# below) fixes the draw itself; these three provide circular-safe
+# distance/median/percentile statistics for consuming the resulting samples.
 def wrap_pm_halfpi(x):
     """Wrap an angle (radians) into (-pi/2, pi/2], respecting pi-periodicity."""
     return ((x + np.pi / 2) % np.pi) - np.pi / 2
@@ -851,10 +852,9 @@ def cube_order(kinds_pol):
     """Cube-order permutation over `kinds_pol` (pol_idx-local order):
     X-kind positions first, then phi-kind, then everything else.
     `cube_order[i]` is the pol_idx-local position placed at cube position
-    i. X-kind params are drawn via the seam-at-0 reparametrization
-    (x_from_cube) instead of a plain bounded-linear draw, so the sampler's
-    own domain seam doesn't coincide with where posterior mass tends to
-    sit (near +-90 deg); `n_clustering_params` (the leading X+phi
+    i. X-kind params are periodic cube dimensions (x_from_cube,
+    periodic_dims), so they come first and their indices are simply
+    0..n_X-1; `n_clustering_params` (the leading X+phi
     dimensions) drives MultiNest's own live-point clustering, so EVPA and
     Faraday depth together decide which raw modes are treated as distinct
     during sampling."""
@@ -865,10 +865,21 @@ def cube_order(kinds_pol):
 
 
 def x_from_cube(u):
-    """Map unit-cube coordinate u in [0,1) to canonical X in (-pi/2, pi/2],
-    with the sampler's own domain seam placed at X=0 instead of X=+-pi/2."""
-    raw = np.pi * u
-    return raw if raw <= np.pi / 2 else raw - np.pi
+    """Map unit-cube coordinate u in [0,1] linearly to X in [-pi/2, pi/2].
+
+    One full turn of the cube coordinate is exactly one EVPA period (pi), and
+    both samplers are told the X dimensions are periodic (periodic_dims), so
+    u=0 and u=1 -- X=-90 and X=+90 deg, the same physical angle -- are the
+    same point to the sampler: there's no seam for a mode to be cut at. This
+    requires the X prior to span the full period; a narrower X prior must not
+    be marked periodic."""
+    return np.pi * u - np.pi / 2
+
+
+def periodic_dims(kinds_cube):
+    """Cube-order indices of the X-kind (EVPA) dimensions: the ones to pass
+    to MultiNest as `wrapped_params` and to dynesty as `periodic`."""
+    return [i for i, k in enumerate(kinds_cube) if k == 'X']
 
 
 # Substrings identifying MultiNest console lines to drop, and the header
@@ -1108,9 +1119,14 @@ def cube_to_value(kind, u_, kind_bounds):
         lo, hi, is_log = kind_bounds['phi']
         if is_log:
             # sign drawn from the cube's own lower/upper half, log10|phi|
-            # uniform in [lo, hi] within each half
+            # uniform in [lo, hi] within each half. The negative half runs
+            # from -10**hi up to -10**lo, so phi increases monotonically with
+            # u_ over the whole cube: -10**lo and +10**lo are neighbours, and
+            # a posterior straddling phi = 0 is one connected region to the
+            # sampler and to the mode clustering (with the negative half
+            # reversed, it was split into two modes at 0).
             if u_ < 0.5:
-                sign, u2 = -1.0, u_ / 0.5
+                sign, u2 = -1.0, 1.0 - u_ / 0.5
             else:
                 sign, u2 = 1.0, (u_ - 0.5) / 0.5
             return sign * 10 ** (lo + u2 * (hi - lo))
@@ -1146,8 +1162,8 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     `kind_bounds` gives the prior bounds for every sampled kind:
     {'p': (lo,hi), 'scale': (lo,hi), 'phi': (lo,hi,is_log), 'dphi':
     (lo,hi,is_log)} (physical units, e.g. fractional p not percent) -- X
-    has no bounds entry, it's always drawn over its full (-pi/2, pi/2]
-    range via the seam-shifted reparametrization (x_from_cube). phi may be
+    has no bounds entry, it's always drawn over its full [-pi/2, pi/2]
+    range as a periodic dimension (x_from_cube, periodic_dims). phi may be
     sampled negative (a sign is drawn separately in log-uniform mode;
     linear mode's bounds may themselves be signed); dphi may not
     (log-uniform mode never draws a sign; linear mode's lower bound is
@@ -1186,6 +1202,8 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     order_cube = cube_order(kinds_pol)
     kinds_cube = [kinds_pol[i] for i in order_cube]
     n_clustering_params = sum(1 for k in kinds_cube if k in ('X', 'phi'))
+    wrapped = set(periodic_dims(kinds_cube))
+    wrapped_params = [1 if i in wrapped else 0 for i in range(ndim)]
 
     def prior(cube, ndim_, nparams):
         for i in range(ndim_):
@@ -1223,6 +1241,7 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
             n_live_points=n_live_points, sampling_efficiency=sampling_efficiency,
             multimodal=True, importance_nested_sampling=False,
             n_clustering_params=n_clustering_params,
+            wrapped_params=wrapped_params,
             evidence_tolerance=evidence_tolerance,
             resume=False, verbose=False,
             dump_callback=_dump if progress_callback is not None else None,
@@ -1588,6 +1607,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     sampler = dynesty.DynamicNestedSampler(
         loglike, prior_transform, ndim, nlive=nlive_init, sample='rslice',
+        periodic=periodic_dims(kinds_cube) or None,
         rstate=np.random.default_rng(seed))
     sampler.run_nested(
         nlive_init=nlive_init, nlive_batch=nlive_batch, dlogz_init=dlogz,

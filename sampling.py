@@ -373,8 +373,12 @@ SAMPLING_P_DEFAULT = (0.0, 30.0)     # %
 # (see SamplingMixin.rebuild_sampling_bounds) switches their sliders between;
 # SAMPLING_LINEAR_RANGE also doubles as the linear mode's default (lo, hi),
 # i.e. unconstrained until the user narrows it.
+# The log extents are per kind: phi's reaches down to |phi| = 10^-2 rad/m^2 so
+# a Faraday depth near 0 isn't pushed away from it by the gap |phi| < 10^lo
+# that the log prior leaves (sign drawn separately, so a posterior straddling
+# phi = 0 jumps across that gap).
 SAMPLING_LINEAR_RANGE = (-5e6, 5e6)
-SAMPLING_LOG_RANGE = (0.0, 6.7)
+SAMPLING_LOG_RANGES = {'phi': (-2.0, 6.7), 'dphi': (0.0, 6.7)}
 
 
 class SamplingBoundsRow(QWidget):
@@ -387,7 +391,7 @@ class SamplingBoundsRow(QWidget):
     phi/dphi rows are log-capable: MainWindow toggles both between a linear
     (rad/m^2) and log10-magnitude range together via set_log_mode(), driven
     by a single checkbox shared above both rows rather than one per row --
-    see SAMPLING_LINEAR_RANGE/SAMPLING_LOG_RANGE."""
+    see SAMPLING_LINEAR_RANGE/SAMPLING_LOG_RANGES."""
     boundsChanged = pyqtSignal()
 
     def __init__(self, kind, latex, unit, extent, default, log_capable=False, parent=None):
@@ -397,7 +401,7 @@ class SamplingBoundsRow(QWidget):
         self.log_flag = False
         if log_capable:
             self.linear_extent = extent
-            self.log_extent = SAMPLING_LOG_RANGE
+            self.log_extent = SAMPLING_LOG_RANGES[kind]
         else:
             self.extent = extent
 
@@ -468,8 +472,9 @@ class SamplingBoundsRow(QWidget):
 
     def values(self):
         """(lo, hi) bounds, in the units shown -- % for p, rad/m^2 for
-        phi/dphi in linear mode, or log10(rad/m^2) (decades, 0..6.7) for
-        phi/dphi in log-uniform mode -- see set_log_mode."""
+        phi/dphi in linear mode, or log10(rad/m^2) (decades, see
+        SAMPLING_LOG_RANGES) for phi/dphi in log-uniform mode -- see
+        set_log_mode."""
         raw_lo, raw_hi = self.slider.values()
         return self.working_from_raw(raw_lo), self.working_from_raw(raw_hi)
 
@@ -497,7 +502,7 @@ class SamplingBoundsRow(QWidget):
 
     def format(self, val):
         if self.kind in ('phi', 'dphi'):
-            # Log-uniform mode's val is already the small (0..6.7) log10
+            # Log-uniform mode's val is already the small (-2..6.7) log10
             # exponent -- plain decimal reads better there; linear mode's
             # val is a raw rad/m^2 value up to +-5e6, where scientific
             # notation is more legible.
