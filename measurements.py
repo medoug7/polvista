@@ -10,11 +10,12 @@ import colorsys
 import csv
 
 import numpy as np
-from PyQt5.QtCore import Qt, pyqtSignal, QPointF
-from PyQt5.QtGui import QPixmap, QPainter, QColor, QPen, QBrush, QPolygonF
+from PyQt5.QtCore import Qt, pyqtSignal, QPoint, QPointF, QRegularExpression, QTimer
+from PyQt5.QtGui import (QPixmap, QPainter, QColor, QPen, QBrush, QPolygonF,
+                         QRegularExpressionValidator)
 from PyQt5.QtWidgets import (
-    QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGroupBox,
-    QScrollArea, QDoubleSpinBox, QSpinBox, QFileDialog, QMessageBox, QSizePolicy, QCheckBox)
+    QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGroupBox, QLineEdit, QFrame, QApplication,
+    QScrollArea, QFileDialog, QMessageBox, QSizePolicy, QCheckBox)
 
 from polvista.models import C, stokes_I
 from polvista.latex_stuff import latex_pixmap
@@ -84,6 +85,67 @@ def band_marker_pixmap(color, size=MARKER_SIZE):
     return pixmap
 
 
+class NumberBox(QLineEdit):
+    """Compact typed-number box (no spin arrows) standing in for the
+    Measurements tab's former QSpinBox/QDoubleSpinBox fields, with the
+    subset of their API this module uses (value/setValue/minimum/
+    setMaximum/valueChanged). Typing only accepts digits, one decimal
+    point and (if lo < 0) a leading minus sign; the value commits on Enter or focus-out, is clamped to
+    [lo, hi], and reverts to the last good value if the text doesn't
+    parse. Selects all on focus, like widgets.ValueLineEdit (not imported
+    from there: widgets.py itself imports this module)."""
+    valueChanged = pyqtSignal(float)
+
+    def __init__(self, value, lo, hi, decimals=3, integer=False, width=56, parent=None):
+        super().__init__(parent)
+        self._min, self._max = lo, hi
+        self._decimals = 0 if integer else decimals
+        self._integer = integer
+        pattern = r'[0-9]*' if integer else r'[0-9]*\.?[0-9]*'
+        if lo < 0:
+            pattern = '-?' + pattern
+        self.setValidator(QRegularExpressionValidator(QRegularExpression(pattern), self))
+        self.setFixedWidth(width)
+        self.setAlignment(Qt.AlignRight)
+        self._value = None
+        self.setValue(value)
+        self.editingFinished.connect(self._commit)
+
+    def value(self):
+        return self._value
+
+    def minimum(self):
+        return self._min
+
+    def setMaximum(self, hi):
+        self._max = hi
+        if self._value is not None and self._value > hi:
+            self.setValue(hi)
+
+    def setValue(self, v):
+        v = min(max(float(v), self._min), self._max)
+        v = int(round(v)) if self._integer else round(v, self._decimals)
+        self.setText(self._format(v))
+        if v != self._value:
+            self._value = v
+            self.valueChanged.emit(float(v))
+
+    def _format(self, v):
+        if self._integer:
+            return str(v)
+        return f'{v:.{self._decimals}f}'.rstrip('0').rstrip('.') or '0'
+
+    def _commit(self):
+        try:
+            self.setValue(float(self.text()))
+        except ValueError:
+            self.setText(self._format(self._value))
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        QTimer.singleShot(0, self.selectAll)  # after Qt's own click-positions-cursor handling
+
+
 # Error floor for the weighted linear fits below -- keeps the fit's weights
 # finite (1/err^2) even if a noise field is set to exactly 0.
 ERR_FLOOR = 1e-8
@@ -115,6 +177,8 @@ def format_sci_latex(value, err):
     no symbol/units of its own -- see format_band_result_latex, which
     wraps this into a full '$symbol=...$' line), exponent picked from
     value's own magnitude (or err's, if value happens to be 0)."""
+    if not (np.isfinite(value) and np.isfinite(err)):
+        return r'\mathrm{n/a}'
     ref = abs(value) if value != 0 else (abs(err) if err != 0 else 1.0)
     exp = int(np.floor(np.log10(ref)))
     scale = 10.0 ** exp
@@ -136,6 +200,32 @@ def format_band_result_latex(band_label, alpha, alpha_err, dep, dep_err, rm, rm_
         rf'        $\alpha={alpha:.2f}\pm{alpha_err:.2f}$' '\n'
         rf'        $\mathrm{{Dep}}={format_sci_latex(dep, dep_err)}\ \mathrm{{GHz^{{-1}}}}$' '\n'
         rf'        $\mathrm{{RM}}={format_sci_latex(rm, rm_err)}\ \mathrm{{rad\,m^{{-2}}}}$' '\n')
+
+
+def channel_average(stokes_at, centers_ghz, width_ghz, rtol=1e-6, n_start=16, n_max=65536):
+    """Average `stokes_at(freqs_ghz) -> (I, P)` (P = Q + iU, complex) over
+    each channel [c - w/2, c + w/2] of width `width_ghz` around every
+    center in `centers_ghz` -- what a real correlator channel records, and
+    so the source's own bandwidth depolarization (Q + iU rotating, and
+    partly cancelling, across the channel). Midpoint rule on a uniform
+    frequency grid, doubling the samples per channel until I and P change
+    by less than `rtol` times the channel's |I| (capped at `n_max`, enough
+    for ~10^4 EVPA turns per channel)."""
+    centers = np.asarray(centers_ghz, dtype=float)
+    n_ch = len(centers)
+    n, prev = n_start, None
+    while True:
+        offsets = (np.arange(n) + 0.5) / n - 0.5
+        freqs = (centers[:, None] + width_ghz * offsets[None, :]).ravel()
+        I, P = stokes_at(freqs)
+        I_avg = I.reshape(n_ch, n).mean(axis=1)
+        P_avg = P.reshape(n_ch, n).mean(axis=1)
+        if prev is not None:
+            change = np.maximum(np.abs(I_avg - prev[0]), np.abs(P_avg - prev[1]))
+            if np.all(change <= rtol * np.abs(I_avg)) or n >= n_max:
+                return I_avg, P_avg
+        prev = (I_avg, P_avg)
+        n *= 2
 
 
 def model_fit_pinned(model_func, wl_arr, pars, wl_pivot):
@@ -334,11 +424,127 @@ def default_bands_for_preset(label, lo_mm, hi_mm):
     return [(center, bw, 4)]
 
 
+# Per-band thermal-noise and leakage settings a new band starts with:
+# noise and d0 in % of Stokes I, psi1 in degrees -- see
+# BandParamsPopup and generate_measurements.
+DEFAULT_BAND_PARAMS = dict(noise=0.01, d0=0.03, psi1=0.0)
+
+NOISE_TIP = 'Random Gaussian noise (1σ) added to Stokes I, Q and U, as a % of Stokes I.'
+LEAK_TIP = ('Leakage of Stokes I into Q and U, with a random phase ψ₀.\n'
+            'x = (ν − ν̄)/(Δν/2) runs from −1 to 1 across the band.')
+
+
+class BandParamsPopup(QFrame):
+    """Small pop-up window holding one band's thermal-noise and leakage
+    settings (or, for 'Set all', the values to copy to every band). Closes
+    on Esc or a click outside it, committing whatever box was being edited.
+    `on_change(params)` is called with the full settings dict every time a
+    value is committed."""
+
+    def __init__(self, title, params, on_change, apply_label=None, parent=None):
+        super().__init__(parent, Qt.Popup)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setFrameShape(QFrame.StyledPanel)
+        self._on_change = on_change
+        layout = QVBoxLayout(self)
+
+        title_label = QLabel(f'<b>{title}</b>')
+        layout.addWidget(title_label)
+
+        self.boxes = dict(
+            noise=NumberBox(params['noise'], 0.0, 100.0, decimals=4, width=50),
+            d0=NumberBox(params['d0'], 0.0, 100.0, decimals=4, width=50),
+            psi1=NumberBox(params['psi1'], -3600.0, 3600.0, decimals=2, width=50),
+        )
+
+        noise_row = QHBoxLayout()
+        noise_label = QLabel('Stokes thermal noise')
+        noise_label.setToolTip(NOISE_TIP)
+        self.boxes['noise'].setToolTip(NOISE_TIP)
+        noise_row.addWidget(noise_label)
+        noise_row.addStretch(1)
+        noise_row.addWidget(self.boxes['noise'])
+        noise_row.addWidget(QLabel('%'))
+        layout.addLayout(noise_row)
+
+        leak_row = QHBoxLayout()
+        leak_label = QLabel('Leakage of I onto QU')
+        leak_label.setToolTip(LEAK_TIP)
+        leak_row.addWidget(leak_label)
+        leak_row.addStretch(1)
+        leak_formula = QLabel()
+        leak_formula.setPixmap(latex_pixmap(r'$D(\nu) = d_0\,e^{\,i(\psi_0 + \psi_1 x)}$'))
+        leak_formula.setToolTip(LEAK_TIP)
+        leak_row.addWidget(leak_formula)
+        layout.addLayout(leak_row)
+
+        d_row = QHBoxLayout()
+        leak_fields = (
+            (r'$d_0$', 'd0', '%', 'Leakage amplitude at the band center (% of Stokes I).'),
+            (r'$\psi_1$', 'psi1', '°', 'Phase change of D from the band center to its edges.'),
+        )
+        for i, (symbol, key, unit, tip) in enumerate(leak_fields):
+            if i:
+                d_row.addStretch(1)
+            sym_label = QLabel()
+            sym_label.setPixmap(latex_pixmap(symbol))
+            sym_label.setToolTip(tip)
+            self.boxes[key].setToolTip(tip)
+            d_row.addWidget(sym_label)
+            d_row.addWidget(self.boxes[key])
+            if unit:
+                d_row.addWidget(QLabel(unit))
+        layout.addLayout(d_row)
+
+        if apply_label is None:
+            # Per-band window: every committed value applies right away.
+            for box in self.boxes.values():
+                box.valueChanged.connect(lambda *_: self._on_change(self.params()))
+        else:
+            # 'Set all': nothing changes until the button is pressed.
+            apply_row = QHBoxLayout()
+            apply_row.addStretch(1)
+            apply_button = QPushButton(apply_label)
+            apply_button.clicked.connect(self._apply_and_close)
+            apply_row.addWidget(apply_button)
+            layout.addLayout(apply_row)
+
+    def params(self):
+        return {key: box.value() for key, box in self.boxes.items()}
+
+    def _apply_and_close(self):
+        for box in self.boxes.values():
+            box._commit()
+        self._on_change(self.params())
+        self.close()
+
+    def hideEvent(self, event):
+        # A click outside closes a Qt.Popup without the edited box ever
+        # losing focus the usual way -- commit its text here instead.
+        for box in self.boxes.values():
+            box._commit()
+        super().hideEvent(event)
+
+    def show_at(self, global_pos):
+        """Show with the window's top-left at `global_pos`, nudged back
+        onto the screen if it would run off its right or bottom edge."""
+        self.adjustSize()
+        screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+        avail = screen.availableGeometry()
+        x = min(global_pos.x(), avail.right() - self.width())
+        y = min(global_pos.y(), avail.bottom() - self.height())
+        self.move(max(x, avail.left()), max(y, avail.top()))
+        self.show()
+
+
 class BandRow(QWidget):
     """One 'Bands' row: central frequency, bandwidth (both GHz), and number
     of spectral windows (SPW) that subdivide the band -- Generate places one
-    point per SPW, at that sub-band's own center frequency."""
+    point per SPW, at that sub-band's own center frequency. Also holds
+    the band's own thermal-noise/leakage settings (`params`, see
+    DEFAULT_BAND_PARAMS), edited from its '...' button."""
     removed = pyqtSignal(object)
+    params_requested = pyqtSignal(object)
 
     def __init__(self, center_ghz=93.3, bw_ghz=14.0, n_spw=4, parent=None):
         super().__init__(parent)
@@ -346,39 +552,40 @@ class BandRow(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(3)
 
-        # No setSuffix()/wide ranges baked into the box itself -- the unit
-        # is its own QLabel outside the spin box, and each box is pinned to
-        # a narrow fixed width, so a full row (both frequencies + SPW +
-        # remove button) fits the left panel's width without the Bands
-        # scroll area ever needing a horizontal scrollbar.
+        # The unit is its own QLabel outside each box, and each box is
+        # pinned to a narrow fixed width, so a full row (both frequencies +
+        # SPW + remove button) fits the left panel's width without the
+        # Bands scroll area ever needing a horizontal scrollbar. NumberBox
+        # only commits on Enter/focus-out, so the bandwidth's maximum (tied
+        # to the center, see _limit_bw) never clamps against a partially
+        # typed center (e.g. '2' of '20').
         center_tip = 'Central (average) frequency of this band.'
         bw_tip = 'Total bandwidth of this band.'
         spw_tip = 'Number of spectral windows (SPW) the band is split into'
 
-        self.center = QDoubleSpinBox()
         # Upper bound reaches into optical frequencies (SDSS g/r/i/z run
-        # ~300,000-750,000 GHz) -- 2000 GHz used to clamp those.
-        self.center.setRange(0.01, 1000000.0)
-        self.center.setDecimals(2)
-        self.center.setFixedWidth(80)
-        self.center.setValue(center_ghz)
+        # ~300,000-750,000 GHz); 3 decimals so sub-GHz centers (e.g.
+        # 0.944 GHz) aren't rounded.
+        self.center = NumberBox(center_ghz, 0.01, 1000000.0, decimals=3, width=58)
         self.center.setToolTip(center_tip)
 
-        self.bw = QDoubleSpinBox()
-        self.bw.setRange(0.001, 1000000.0)
-        self.bw.setDecimals(2)
-        self.bw.setFixedWidth(72)
+        self.bw = NumberBox(1.0, 0.001, 1000000.0, decimals=3, width=54)
+        self._limit_bw()
         self.bw.setValue(bw_ghz)
+        self.center.valueChanged.connect(self._limit_bw)
         self.bw.setToolTip(bw_tip)
 
-        self.n_spw = QSpinBox()
-        self.n_spw.setRange(1, 64)
-        self.n_spw.setFixedWidth(40)
-        self.n_spw.setValue(n_spw)
+        self.n_spw = NumberBox(n_spw, 1, 1000, integer=True, width=34)
         self.n_spw.setToolTip(spw_tip)
 
+        self.params = dict(DEFAULT_BAND_PARAMS)
+        self.params_button = QPushButton('...')
+        self.params_button.setFixedWidth(20)
+        self.params_button.clicked.connect(lambda: self.params_requested.emit(self))
+        self.update_params_tooltip()
+
         self.remove_button = QPushButton('×')
-        self.remove_button.setFixedWidth(22)
+        self.remove_button.setFixedWidth(20)
         self.remove_button.setToolTip('Remove this band')
         self.remove_button.clicked.connect(lambda: self.removed.emit(self))
 
@@ -397,7 +604,24 @@ class BandRow(QWidget):
         layout.addWidget(QLabel('GHz'))
         layout.addWidget(spw_label)
         layout.addWidget(self.n_spw)
+        layout.addWidget(self.params_button)
         layout.addWidget(self.remove_button)
+
+    def set_params(self, params):
+        self.params = dict(params)
+        self.update_params_tooltip()
+
+    def update_params_tooltip(self):
+        p = self.params
+        self.params_button.setToolTip(
+            f"Noise and leakage of this band\n"
+            f"noise {p['noise']:g}%, d₀ {p['d0']:g}%, ψ₁ {p['psi1']:g}°")
+
+    def _limit_bw(self, *_):
+        """Keep the band's lower edge (center - bw/2) above 0 GHz: a band
+        wider than twice its center would put SPWs at negative (unphysical)
+        frequencies. Lowering the center below bw/2 shrinks bw to fit."""
+        self.bw.setMaximum(max(self.bw.minimum(), 2.0 * self.center.value() * 0.999))
 
     def spw_freqs_ghz(self):
         """One frequency per SPW [GHz], at the center of each of `n_spw`
@@ -422,6 +646,7 @@ class MeasurementsMixin:
         # the same setting as Preferences > Bands On/Off (see
         # MainWindow.apply_plot_preferences).
         bands_box = QGroupBox()
+        self.bands_box = bands_box  # its right edge anchors the band-params pop-ups
         bands_layout = QVBoxLayout(bands_box)
         bands_title_row = QHBoxLayout()
         bands_title_row.addWidget(QLabel('Bands'))
@@ -435,6 +660,7 @@ class MeasurementsMixin:
 
         self.bands_container = QWidget()
         self.bands_container_layout = QVBoxLayout(self.bands_container)
+        self.bands_container_layout.setContentsMargins(4, 4, 4, 4)
         self.bands_container_layout.addStretch(1)
 
         self.bands_scroll = QScrollArea()
@@ -442,38 +668,31 @@ class MeasurementsMixin:
         self.bands_scroll.setWidget(self.bands_container)
         bands_layout.addWidget(self.bands_scroll, stretch=1)
 
-        add_band_row = QHBoxLayout()
+        # '+ Add band' (left) and 'Set all' (right) live inside the scrolled
+        # band list itself, right under the last row (add_band_row inserts
+        # new rows just above this button row).
         self.add_band_button = QPushButton('+ Add band')
         self.add_band_button.clicked.connect(lambda: self.add_band_row())
-        add_band_row.addWidget(self.add_band_button)
-        add_band_row.addStretch(1)
-        bands_layout.addLayout(add_band_row)
+        self.set_all_button = QPushButton('Set all')
+        self.set_all_button.setToolTip('Set the same noise and leakage for every band.')
+        self.set_all_button.clicked.connect(self.open_set_all_params)
+        self.band_buttons_row = QWidget()
+        band_buttons_layout = QHBoxLayout(self.band_buttons_row)
+        band_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        band_buttons_layout.addWidget(self.add_band_button)
+        band_buttons_layout.addStretch(1)
+        band_buttons_layout.addWidget(self.set_all_button)
+        self.bands_container_layout.insertWidget(0, self.band_buttons_row)
+        self._band_params_popup = None
 
-        bands_layout.addWidget(QLabel('Noise (1σ, % of Stokes I)'))
-
-        # Label left-aligned, spinbox+unit right-aligned against the box's
-        # own right border (the stretch between them absorbs the gap).
-        i_row = QHBoxLayout()
-        i_row.addWidget(QLabel('Stokes I:'))
-        i_row.addStretch(1)
-        self.meas_i_noise = QDoubleSpinBox()
-        self.meas_i_noise.setRange(0.0, 100.0)
-        self.meas_i_noise.setDecimals(3)
-        self.meas_i_noise.setValue(0.25)
-        i_row.addWidget(self.meas_i_noise)
-        i_row.addWidget(QLabel('%'))
-        bands_layout.addLayout(i_row)
-
-        qu_row = QHBoxLayout()
-        qu_row.addWidget(QLabel('Stokes Q, U:'))
-        qu_row.addStretch(1)
-        self.meas_qu_noise = QDoubleSpinBox()
-        self.meas_qu_noise.setRange(0.0, 100.0)
-        self.meas_qu_noise.setDecimals(3)
-        self.meas_qu_noise.setValue(0.03)
-        qu_row.addWidget(self.meas_qu_noise)
-        qu_row.addWidget(QLabel('%'))
-        bands_layout.addLayout(qu_row)
+        self.bw_depol_check = QCheckBox('Bandwidth depolarization')
+        self.bw_depol_check.setChecked(True)
+        self.bw_depol_check.setToolTip(
+            'On: average I, Q and U across each channel\'s width.\n'
+            'Off: take them at the channel\'s center frequency.')
+        bands_layout.addWidget(self.bw_depol_check)
+        # One blank text line between the toggle and the buttons.
+        bands_layout.addSpacing(self.measurements_tab.fontMetrics().lineSpacing())
 
         # Clear/Generate on the left, sharing that half of the row evenly
         # (Expanding size policy so they actually grow to fill it, not just
@@ -544,19 +763,17 @@ class MeasurementsMixin:
         for center_ghz, bw_ghz, n_spw in DEFAULT_BANDS_BY_PRESET[STANDARD_ALMA_LABEL]:
             self.add_band_row(center_ghz, bw_ghz, n_spw)
 
-        # Default height fits exactly this many rows (3, from the seeding
-        # above) without a scrollbar -- more bands than that scroll, so the
-        # box can't keep eating into the Spectral parameters box below it.
-        # activate() first so sizeHint() reflects the 3 rows just added
-        # (otherwise it can under-measure by a few px, just enough to force
-        # a needless scrollbar -- which then steals width from the
-        # viewport and re-triggers the horizontal scrolling this layout is
-        # meant to avoid); the frame width and a small buffer cover the
-        # scroll area's own border, also not part of that sizeHint.
+        # Fixed height showing 3.5 band rows: the half row cut off at the
+        # bottom signals there is more to scroll to (the remaining rows and
+        # '+ Add band'), and keeps the box from eating into the Spectral
+        # parameters box below it. activate() first so the row's sizeHint
+        # reflects its final layout; the frame width covers the scroll
+        # area's own border.
         self.bands_container_layout.activate()
-        content_h = self.bands_container.sizeHint().height()
+        pitch = self.band_rows[0].sizeHint().height() + self.bands_container_layout.spacing()
+        top = self.bands_container_layout.contentsMargins().top()
         frame = 2 * self.bands_scroll.frameWidth()
-        self.bands_scroll.setFixedHeight(content_h + frame + 6)
+        self.bands_scroll.setFixedHeight(round(top + 3.5 * pitch) + frame)
 
     def on_band_edited(self, *_):
         """A band was added or its frequency range edited: redraw the shaded
@@ -575,9 +792,11 @@ class MeasurementsMixin:
     def add_band_row(self, center_ghz=93.3, bw_ghz=14.0, n_spw=4):
         row = BandRow(center_ghz, bw_ghz, n_spw)
         row.removed.connect(self.remove_band_row)
+        row.params_requested.connect(self.open_band_params)
         row.center.valueChanged.connect(self.on_band_edited)
         row.bw.valueChanged.connect(self.on_band_edited)
-        self.bands_container_layout.insertWidget(self.bands_container_layout.count() - 1, row)
+        self.bands_container_layout.insertWidget(
+            self.bands_container_layout.indexOf(self.band_buttons_row), row)
         self.band_rows.append(row)
         self.on_band_edited()
 
@@ -597,6 +816,38 @@ class MeasurementsMixin:
     def remove_band_row(self, row):
         self.band_rows.remove(row)
         row.setParent(None)
+
+    def _show_band_params_popup(self, popup, anchor_widget):
+        """Open `popup` just right of the Bands box, top-aligned with
+        `anchor_widget` (the band row, or the 'Set all' button)."""
+        if self._band_params_popup is not None:
+            self._band_params_popup.close()
+        self._band_params_popup = popup
+        popup.destroyed.connect(lambda *_: setattr(self, '_band_params_popup', None)
+                                if self._band_params_popup is popup else None)
+        x = self.bands_box.mapToGlobal(QPoint(self.bands_box.width() + 4, 0)).x()
+        y = anchor_widget.mapToGlobal(QPoint(0, 0)).y()
+        popup.show_at(QPoint(x, y))
+
+    def open_band_params(self, row):
+        """'...' on a band row: edit that band's own noise/leakage."""
+        n = self.band_rows.index(row) + 1
+        title = f'Band {n} ({row.center.value():g} GHz)'
+        popup = BandParamsPopup(title, row.params, row.set_params, parent=self)
+        self._show_band_params_popup(popup, row)
+
+    def open_set_all_params(self):
+        """'Set all': copy one set of noise/leakage values to every band,
+        starting from the first band's own values."""
+        start = self.band_rows[0].params if self.band_rows else DEFAULT_BAND_PARAMS
+
+        def apply_all(params):
+            for row in self.band_rows:
+                row.set_params(params)
+
+        popup = BandParamsPopup('All bands', start, apply_all,
+                                apply_label='Apply to all bands', parent=self)
+        self._show_band_params_popup(popup, self.set_all_button)
 
     def set_spectral_params_message(self, text):
         """Show a plain, markerless status line in the Spectral parameters
@@ -704,8 +955,6 @@ class MeasurementsMixin:
             nu_min = C / wl_pivot / 1e6  # MHz, matches stokes_I's own nu_min convention
         self.data_nu_min = nu_min
 
-        i_noise = self.meas_i_noise.value()    # % of Stokes I
-        qu_noise = self.meas_qu_noise.value()  # % of Stokes I
 
         rng = np.random.default_rng()
 
@@ -717,22 +966,58 @@ class MeasurementsMixin:
             n = len(freqs_ghz)
             wl_arr = C / (freqs_ghz * 1e9)  # m
 
-            I_true = stokes_I(wl_arr, spec.n_components, pars, nu_min=nu_min)
-            fit_true = model_fit_pinned(func, wl_arr, pars, wl_pivot)
-            Q_true, U_true = fit_true.real * I_true, fit_true.imag * I_true
+            # Residual instrumental leakage of I into Q + iU: one complex
+            # D(nu) = d0 * exp(i*(psi0 + psi1*x)) per band, with
+            # x = (nu - nu_c) / (bw/2) in [-1, 1] across the band: a
+            # constant amplitude d0 whose phase rotates linearly with
+            # frequency by psi1 from the band center to its edges (the
+            # rotation is what biases the band's EVPA/RM slope). D is shared
+            # by all the band's SPWs (same receiver), so unlike the thermal
+            # noise below it does not average down across SPWs. psi0 is
+            # drawn uniformly per band (different receivers have unrelated
+            # D-terms); psi1 is applied with the sign typed, so experiments
+            # stay controlled. No parallactic-angle dilution: this is the
+            # residual as it lands in the sky frame.
+            # Each band's own noise/leakage settings (its '...' window).
+            noise = row.params['noise'] / 100.0     # fraction of local Stokes I
+            d0_amp = row.params['d0'] / 100.0       # leakage amplitude, fraction of I
+            psi1 = np.radians(row.params['psi1'])   # phase change, center -> edge [rad]
+            psi0 = rng.uniform(0, 2 * np.pi)
+            band_c, band_half = row.center.value(), row.bw.value() / 2
 
-            # Noise is injected directly into I, Q, U (each a fixed % of the
-            # model's own local Stokes I) -- p and EVPA are never given
-            # their own noise, they're derived from the noisy I/Q/U by the
-            # same error propagation a real reduction pipeline would use
-            # (propagate_pol_errors), same as app.py's own Load Data path.
-            I_err = i_noise / 100.0 * np.abs(I_true)
-            Q_err = qu_noise / 100.0 * np.abs(I_true)
-            U_err = qu_noise / 100.0 * np.abs(I_true)
+            def stokes_at(f_ghz):
+                """Model I and leaked P = Q + iU + D*I at frequencies f_ghz."""
+                wl = C / (f_ghz * 1e9)  # m
+                I = stokes_I(wl, spec.n_components, pars, nu_min=nu_min)
+                D = d0_amp * np.exp(1j * (psi0 + psi1 * (f_ghz - band_c) / band_half))
+                return I, (model_fit_pinned(func, wl, pars, wl_pivot) + D) * I
 
-            I_obs = I_true + rng.normal(0, I_err, n)
-            Q_obs = Q_true + rng.normal(0, Q_err, n)
-            U_obs = U_true + rng.normal(0, U_err, n)
+            # Bandwidth depolarization on: each SPW is one channel of width
+            # bw/n, and records I and Q + iU (leakage included) averaged
+            # across it, as a correlator does. Off: the values at the
+            # channel's center frequency.
+            if self.bw_depol_check.isChecked():
+                I_true, P_true = channel_average(stokes_at, freqs_ghz, row.bw.value() / n)
+            else:
+                I_true, P_true = stokes_at(freqs_ghz)
+
+            # Thermal noise is injected directly into I, Q, U -- the same
+            # 1-sigma for all three (radiometer noise is ~equal in every
+            # Stokes parameter), set as a % of the model's own local Stokes
+            # I. p and EVPA are never given their own noise; they're
+            # derived from the noisy I/Q/U by the same error propagation a
+            # real reduction pipeline would use (propagate_pol_errors), as
+            # app.py's own Load Data path does.
+            sigma_th = noise * np.abs(I_true)
+            I_obs = I_true + rng.normal(0, sigma_th, n)
+            Q_obs = P_true.real + rng.normal(0, sigma_th, n)
+            U_obs = P_true.imag + rng.normal(0, sigma_th, n)
+
+            # Error bars carry only the thermal noise: a real pipeline
+            # doesn't know the residual leakage, which is a systematic
+            # (and shared across a band's SPWs, so per-point quadrature
+            # wouldn't describe it correctly anyway).
+            I_err = Q_err = U_err = sigma_th
 
             p_frac, p_frac_err, evpa_rad, evpa_err_rad = propagate_pol_errors(
                 I_obs, Q_obs, U_obs, I_err, Q_err, U_err)

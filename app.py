@@ -47,6 +47,15 @@ def ensure_qt_plugin_path():
 
 ensure_qt_plugin_path()
 
+# polvista never renders through OpenGL (every canvas is matplotlib's raster
+# Agg backend), but Qt's xcb GLX integration still looks up a GLX visual for
+# each new top-level window -- including every tooltip, which Qt recreates on
+# each hover -- and on setups with no matching FBConfig (e.g. XWayland) it
+# prints a 'qt.glx: qglx_findConfig: Failed to finding matching FBConfig'
+# line to the terminal every time. Skip that integration entirely (set
+# before QApplication exists; a user's own value still wins).
+os.environ.setdefault('QT_XCB_GL_INTEGRATION', 'none')
+
 import re
 import csv
 import json
