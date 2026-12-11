@@ -7,7 +7,7 @@ Reproduces what the Sampling tab's Fit! button does, with its defaults:
      the weighted two-component models) -- held fixed while sampling;
   2. fitting.multinest_fit() over every p/X/phi/dphi/scale parameter with
      p in [0, 30 %], X over its full period, phi/sigma_phi log-uniform in
-     log10 [-2, 6.7] / [0, 6.7] (sign of phi drawn separately),
+     log10 [-2, 6.7] / [-2, 6.7] (sign of phi drawn separately),
      n_live_points from the model's registered preset, sampling efficiency 0.2, evidence tol 0.5;
   3. mode-family clustering to pick the winning family (done inside
      multinest_fit).

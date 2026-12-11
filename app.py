@@ -783,8 +783,9 @@ BW_MODE_TIPS = {
     'off': 'No channel averaging: the model is evaluated at the channel centres.',
 }
 BW_LIMITS_TIP = (
-    'With a bandwidth column (Auto) or a Standard bandwidth, the Sampling tab\'s\n'
-    'φ and σ_φ upper bounds are set to φ₅₀ = √3/δλ²: the Faraday depth at which the\n'
+    'Unless Off, the Sampling tab\'s φ and σ_φ upper bounds are set to\n'
+    'φ₅₀ = √3/δλ² (Auto without a bandwidth column: from the channel separation):\n'
+    'the Faraday depth at which the\n'
     'most depolarized channel (the widest in λ²) has lost half its polarized signal\n'
     '(Brentjens & de Bruyn 2005, eq. 15; RM-Tools\' default φ_max).')
 
@@ -2253,16 +2254,6 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         if len(freq) < 2:
             return None
         return np.full(len(freq), abs(freq[1] - freq[0]))  # freq is sorted
-
-    def bw_limit_widths(self):
-        """Channel widths the Sampling tab's phi/dphi bounds are derived from
-        (apply_bw_prior_limits): only ones actually known -- a bandwidth
-        column or a Standard bandwidth, not Auto's channel-separation guess."""
-        if self.fit_data is None or self.bw_mode == 'off':
-            return None
-        if self.bw_mode == 'standard':
-            return self.fit_channel_widths()
-        return self.data_chan_width
 
     def fit_channels(self, phi_max=None):
         """ChannelAverage for the loaded data (fitting.ChannelAverage: model

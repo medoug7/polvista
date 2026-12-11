@@ -485,6 +485,7 @@ def estimate_shape_2comp(freq, I, eps, nu0_1_init, nu0_2_init, alpha_init,
 # MainWindow.run_sampling_fit in app.py). Single-process only: no
 # MPI/joblib/ProcessPoolExecutor anywhere -- polvista fits one model at a
 # time.
+import json
 import os
 import sys
 import contextlib
@@ -1232,10 +1233,56 @@ def cube_to_value(kind, u_, kind_bounds):
     return min(max(lo + u_ * (hi - lo), lo), hi)
 
 
+def value_to_cube(kind, v, kind_bounds):
+    """Inverse of cube_to_value(), vectorized over the array `v`: the unit-
+    cube coordinate a physical value was drawn from. Needed where a sampler
+    returns only physical samples (MultiNest's own output files) but
+    split_modes() wants the cube coordinate (phi clustered in log space)."""
+    v = np.asarray(v, dtype=float)
+    if kind == 'X':
+        return (wrap_pm_halfpi(v) + np.pi / 2) / np.pi
+    if kind in ('phi', 'dphi'):
+        lo, hi, is_log = kind_bounds[kind]
+        if is_log:
+            u2 = (np.log10(np.maximum(np.abs(v), 1e-300)) - lo) / (hi - lo)
+            if kind == 'dphi':
+                return u2
+            return np.where(v < 0, 0.5 * (1.0 - u2), 0.5 + 0.5 * u2)
+        if kind == 'dphi':
+            lo = max(lo, 0.0)
+        return (v - lo) / (hi - lo)
+    lo, hi = kind_bounds[kind]
+    return (v - lo) / (hi - lo)
+
+
+# Sidecar multinest_fit() writes next to an importance-nested-sampling run:
+# MultiNest does no mode separation with INS on (no post_separate.dat, one
+# "mode"), so the modes are rebuilt from the weighted samples as for dynesty,
+# and that needs the prior bounds (value_to_cube) when the run is reloaded.
+MULTINEST_INS_FILE = 'ins.json'
+
+
+def multinest_ins_modes(outputfiles_basename, logz, idx_pol, order_cube, kinds_cube, kinds_pol, kind_bounds,
+                        rng, param_scale=None):
+    """Raw modes of an importance-nested-sampling MultiNest run: its weighted
+    samples (`<basename>.txt`: weight, -2 ln L, params in cube order) split
+    into modes by dynesty_modes(), each mode's evidence its weight share of
+    the INS global ln Z `logz`."""
+    rows = np.loadtxt(outputfiles_basename + '.txt', ndmin=2)
+    w = rows[:, 0]
+    keep = w > 0
+    samples = rows[keep, 2:2 + len(kinds_cube)]
+    samples_u = np.column_stack([value_to_cube(k, samples[:, i], kind_bounds) for i, k in enumerate(kinds_cube)])
+    logwt = np.log(w[keep] / w[keep].sum()) + logz  # MultiNest's weights sum to 1; dynesty's logwt to ln Z
+    return dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cube, kinds_pol,
+                         rng, param_scale=param_scale)
+
+
 def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                    outputfiles_basename, n_live_points=400,
                    sampling_efficiency=0.2, evidence_tolerance=0.5,
-                   progress_callback=None, n_iter_before_update=100, chan=None):
+                   progress_callback=None, n_iter_before_update=100, chan=None,
+                   importance_nested_sampling=False):
     """Fit `model` to fractional Stokes q=Q/I, u=U/I data via MultiNest
     nested sampling with multimodal mode-finding enabled, then pick the
     winning mode-family (see best_family()) as the reported point
@@ -1276,6 +1323,17 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     `chan` (optional ChannelAverage for these data points): model each
     point as the channel average of the model -- bandwidth depolarization,
     see ChannelAverage. None evaluates the model at the channel centres.
+
+    `importance_nested_sampling`: report MultiNest's INS evidence instead of
+    its vanilla nested-sampling one. The vanilla estimate is biased high
+    whenever the likelihood has a plateau -- here, the region of large
+    sigma_phi where the model is fully depolarized and ln L is bit-identical
+    -- because MultiNest removes tied live points one at a time as if each
+    shrank the volume by exp(-1/N) (Fowlie, Handley & Su 2020); INS is not
+    affected. MultiNest does no mode separation with INS on, so the modes
+    are rebuilt from the weighted samples as for dynesty
+    (multinest_ins_modes); a MULTINEST_INS_FILE sidecar records the prior
+    bounds that needs, for load_previous_run().
 
     Returns (best_pars, errs, info): `best_pars`/`errs` are full-length
     (spectral slots filled from `spectral_pars`, errs=(0,0) there); `info`
@@ -1334,7 +1392,8 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
             loglike, prior, ndim,
             outputfiles_basename=outputfiles_basename,
             n_live_points=n_live_points, sampling_efficiency=sampling_efficiency,
-            multimodal=True, importance_nested_sampling=False,
+            multimodal=not importance_nested_sampling,
+            importance_nested_sampling=importance_nested_sampling,
             n_clustering_params=n_clustering_params,
             wrapped_params=wrapped_params,
             evidence_tolerance=evidence_tolerance,
@@ -1350,10 +1409,17 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     # but get_stats() additionally sorts and numpy.interp's the *entire*
     # posterior column-by-column to build that table -- seconds of wasted
     # work on a run with many samples, all thrown away below.
-    stats = analyzer.get_mode_stats()
+    stats = analyzer.get_mode_stats()  # 'global evidence' is the INS one on an INS run
 
-    best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol, order_cube,
-                                       chan=chan)
+    if importance_nested_sampling:
+        with open(outputfiles_basename + MULTINEST_INS_FILE, 'w') as f:
+            json.dump({'kind_bounds': kind_bounds}, f)
+        modes = multinest_ins_modes(outputfiles_basename, stats['global evidence'], idx_pol, order_cube, kinds_cube,
+                                    kinds_pol, kind_bounds, np.random.default_rng(42))
+        best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol, chan=chan)
+    else:
+        best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol,
+                                         order_cube, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
                              stats['global evidence'], stats['global evidence error'], 2 * len(wl), chan)
 
@@ -1492,8 +1558,19 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
     # work on a run with many samples, all thrown away below.
     stats = analyzer.get_mode_stats()
 
-    best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol, order_cube,
-                                       degenerate_pair=degenerate_pair, param_scale=param_scale, chan=chan)
+    ins_path = outputfiles_basename + MULTINEST_INS_FILE
+    if os.path.exists(ins_path):  # INS run: no post_separate.dat, modes rebuilt from the samples
+        with open(ins_path) as f:
+            kind_bounds = {k: tuple(v) for k, v in json.load(f)['kind_bounds'].items()}
+        kinds_cube = [kinds_pol[i] for i in order_cube]
+        modes = multinest_ins_modes(outputfiles_basename, stats['global evidence'], idx_pol, order_cube, kinds_cube,
+                                    kinds_pol, kind_bounds, np.random.default_rng(42), param_scale=param_scale)
+        best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
+                                                    degenerate_pair=degenerate_pair, chan=chan)
+    else:
+        best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol,
+                                         order_cube, degenerate_pair=degenerate_pair, param_scale=param_scale,
+                                         chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
                              stats['global evidence'], stats['global evidence error'], 2 * len(wl), chan)
 
@@ -1516,16 +1593,28 @@ DYNESTY_DEFAULTS = dict(pfrac=0.7, dlogz=0.2)
 # of MultiNest's own output files.
 DYNESTY_SAMPLES_FILE = 'dynesty_samples.npz'
 
-# dynesty_modes(): two clusters of posterior samples are separate raw modes if
-# no chain of samples links them with steps smaller than MODE_GAP (single-
-# linkage cut, in units of the prior's own extent: the unit-cube coordinate for
-# phi, and the circle of circumference 1 for an EVPA). Clusters holding less
-# than MODE_MIN_SHARE of the posterior weight are absorbed into the nearest
-# larger one rather than reported as modes of their own -- sparse posterior
-# tails would otherwise be "shredded" into spurious islands (cf. Buchner 2016).
+# split_modes() (used for importance-nested-sampling MultiNest runs, see
+# multinest_ins_modes): two clusters of posterior samples are separate raw
+# modes if no chain of samples links them with steps smaller than MODE_GAP
+# (single-linkage cut, in units of the prior's own extent: the unit-cube
+# coordinate for phi, and the circle of circumference 1 for an EVPA).
+# Clusters holding less than MODE_MIN_SHARE of the posterior weight are
+# absorbed into the nearest larger one rather than reported as modes of their
+# own -- sparse posterior tails would otherwise be "shredded" into spurious
+# islands (cf. Buchner 2016). dynesty runs use pathdip_modes() instead.
 MODE_GAP = 0.05
 MODE_MIN_SHARE = 0.005
 MODE_N_POINTS = 4000
+
+# pathdip_modes() (dynesty runs): two groups of samples are one mode if some
+# path between them never drops more than PATHDIP_DELTA in ln L below the
+# lower of their two peaks -- persistence ("ToMATo") clustering of every
+# point the sampler recorded, with ln L as the height (Chazal et al. 2013,
+# J. ACM 60, 41). See polvista_test/pathdip.txt.
+PATHDIP_DELTA = 2.0        # ln L depth that separates two modes
+PATHDIP_K = 15             # neighbours per point in the sample graph
+PATHDIP_N_SEG = 40         # points tested on each peak-to-peak segment
+PATHDIP_MAX_POINTS = 250_000  # above this, cluster a random subset and label the rest by nearest neighbour
 
 
 def split_modes(samples, samples_u, weights, kinds_cube, rng, gap=MODE_GAP, min_share=MODE_MIN_SHARE,
@@ -1579,11 +1668,176 @@ def split_modes(samples, samples_u, weights, kinds_cube, rng, gap=MODE_GAP, min_
     return labels[nearest]
 
 
+def pathdip_modes(samples_u, logl, weights, kinds_cube, cube_loglike, rng, delta=PATHDIP_DELTA, k=PATHDIP_K,
+                  min_share=MODE_MIN_SHARE, n_seg=PATHDIP_N_SEG, max_points=PATHDIP_MAX_POINTS):
+    """Label every sample with a raw-mode index (0..n_modes-1) by where the
+    likelihood itself dips between them, not by distance or sample density.
+
+    `samples_u` are all the sampler's points in unit-cube coordinates (cube
+    order, kinds `kinds_cube`), `logl` their ln L, `weights` their posterior
+    weights, and `cube_loglike(u)` the same ln L at any cube point (used only
+    for the midpoint and segment checks below).
+
+    1. Graph: each point joined to its `k` nearest neighbours. Every
+       parameter is in its cube coordinate (so log-uniform phi/sigma_phi in
+       log space), an EVPA as the point (cos 2 pi u, sin 2 pi u)/(2 pi) on a
+       circle (no seam at +-90 deg), each divided by its posterior spread.
+    2. Flooding: points are added in decreasing ln L with a union-find. A
+       point with no higher neighbour starts a cluster (a peak). A point
+       touching two clusters is on the saddle between them: they merge if
+       it lies less than `delta` below the lower peak -- and ln L at the
+       midpoint of the joining edge does too, since a graph edge can jump a
+       narrow valley no sample landed in.
+    3. Clusters holding < `min_share` of the weight are absorbed into the
+       neighbour they join across the highest saddle.
+    4. Segment check: two remaining clusters also merge if ln L never drops
+       more than `delta` below the lower peak along the straight line
+       between their peaks (`n_seg` points, X wrapped). The sparse graph
+       can show a false dip on a flat plateau (a fully depolarized
+       component leaves ln L constant over a prior-sized sheet); a single
+       path within `delta` proves the two are one mode.
+    """
+    from scipy.spatial import cKDTree
+
+    U_all = np.asarray(samples_u, dtype=float)
+    n_all, ndim = U_all.shape
+    if n_all < 2 or ndim == 0:
+        return np.zeros(n_all, dtype=int)
+    periodic = np.array([kk == 'X' for kk in kinds_cube])
+    L_all = np.where(np.isfinite(logl), logl, -np.inf)
+
+    def features(U, w):
+        w = w / w.sum()
+        cols = []
+        for i in range(ndim):
+            if periodic[i]:
+                c = np.column_stack([np.cos(2 * np.pi * U[:, i]), np.sin(2 * np.pi * U[:, i])]) / (2 * np.pi)
+            else:
+                c = U[:, i:i + 1]
+            spread = float(np.sqrt(np.sum(w @ (c - w @ c) ** 2)))
+            cols.append(c / max(spread, 1e-12))
+        return np.hstack(cols)
+
+    sub = np.sort(rng.choice(n_all, max_points, replace=False)) if n_all > max_points else np.arange(n_all)
+    U, L, w = U_all[sub], L_all[sub], np.asarray(weights, dtype=float)[sub]
+    if w.sum() <= 0:
+        w = np.ones(len(sub))
+    X = features(U, w)
+    n = len(sub)
+    _, nbrs = cKDTree(X).query(X, k=min(k + 1, n))
+    order = np.argsort(-L, kind='stable')
+    rank = np.empty(n, dtype=int)
+    rank[order] = np.arange(n)
+    parent = np.arange(n)
+    peak = L.copy()  # valid at roots
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def between(ua, ub, t):
+        d = ub - ua
+        d[periodic] = (d[periodic] + 0.5) % 1.0 - 0.5
+        m = ua + t * d
+        m[periodic] %= 1.0
+        return m
+
+    # 2. flooding
+    for i in order:
+        older = [j for j in nbrs[i, 1:] if rank[j] < rank[i]]
+        if not older:
+            continue  # a new peak
+        parent[i] = find(max(older, key=lambda j: L[j]))
+        for j in older:
+            ri, rj = find(i), find(j)
+            if ri == rj:
+                continue
+            lo_peak = min(peak[ri], peak[rj])
+            if lo_peak - L[i] >= delta:
+                continue
+            if lo_peak - cube_loglike(between(U[i], U[j], 0.5)) >= delta:
+                continue
+            hi_r, lo_r = (ri, rj) if peak[ri] >= peak[rj] else (rj, ri)
+            parent[lo_r] = hi_r
+    roots = np.array([find(i) for i in range(n)])
+
+    # 3. absorb negligible clusters, smallest first
+    while True:
+        ids, inv = np.unique(roots, return_inverse=True)
+        share = np.bincount(inv, weights=w) / w.sum()
+        small = np.flatnonzero(share < min_share)
+        if len(small) == 0 or len(ids) == 1:
+            break
+        s_ = small[np.argmin(share[small])]
+        members = np.flatnonzero(inv == s_)
+        best_L, target = -np.inf, None
+        for i in members:
+            for j in nbrs[i, 1:]:
+                if inv[j] != s_ and min(L[i], L[j]) > best_L:
+                    best_L, target = min(L[i], L[j]), roots[j]
+        if target is None:  # isolated in the graph: to the heaviest cluster
+            target = ids[np.argmax(np.where(np.arange(len(ids)) == s_, -1.0, share))]
+        roots[members] = target
+    _, lab = np.unique(roots, return_inverse=True)
+
+    # 4. straight-segment check between the remaining clusters' peaks
+    n_cl = int(lab.max() + 1)
+    pk = [np.flatnonzero(lab == c)[np.argmax(L[lab == c])] for c in range(n_cl)]
+    pk_L = [L[i] for i in pk]
+    par = list(range(n_cl))
+
+    def find2(x):
+        while par[x] != x:
+            x = par[x]
+        return x
+    for a in range(n_cl):
+        for b in range(a + 1, n_cl):
+            if find2(a) == find2(b):
+                continue
+            floor = min(pk_L[a], pk_L[b]) - delta
+            if all(cube_loglike(between(U[pk[a]], U[pk[b]], t)) >= floor
+                   for t in np.linspace(0, 1, n_seg)[1:-1]):
+                par[find2(b)] = find2(a)
+    _, lab = np.unique([find2(c) for c in lab], return_inverse=True)
+
+    if n == n_all:
+        return lab
+    out = np.empty(n_all, dtype=int)
+    out[sub] = lab
+    rest = np.setdiff1d(np.arange(n_all), sub)
+    _, nn = cKDTree(X).query(features(np.vstack([U, U_all[rest]]), np.concatenate([w, np.zeros(len(rest))]))[n:])
+    out[rest] = lab[nn]
+    return out
+
+
+def cube_loglike_from_bounds(loglike, kinds_cube, kind_bounds):
+    """`loglike` (physical, cube-ordered values -> ln L) as a function of
+    the unit-cube point instead, through the prior transform."""
+    return lambda u: loglike(np.array([cube_to_value(kk, float(x), kind_bounds) for kk, x in zip(kinds_cube, u)]))
+
+
+def cube_loglike_from_samples(loglike, samples, samples_u):
+    """Same as cube_loglike_from_bounds() for a run saved without its prior
+    bounds: each coordinate's prior transform is monotonic in its own cube
+    coordinate alone, so it is read off the run's own (cube, physical)
+    sample pairs by interpolation."""
+    maps = []
+    for i in range(samples.shape[1]):
+        o = np.argsort(samples_u[:, i])
+        maps.append((samples_u[o, i], samples[o, i]))
+    return lambda u: loglike(np.array([np.interp(x, xp, fp) for x, (xp, fp) in zip(u, maps)]))
+
+
 def dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cube, kinds_pol,
-                  rng, param_scale=None):
+                  rng, param_scale=None, logl=None, cube_loglike=None):
     """Raw modes (mode_summary() dicts, pol_idx-local column order) from a
     dynesty run's weighted samples -- the stand-in for MultiNest's
     post_separate.dat blocks that best_family_from_modes() consumes.
+
+    The samples are split into modes by pathdip_modes() when `logl` (each
+    sample's ln L) and `cube_loglike` are given, else by split_modes().
 
     A mode's local log-evidence is the run's ln Z plus the log of its share
     of the (normalised) posterior weight: dynesty's importance weights sum
@@ -1591,7 +1845,10 @@ def dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cu
     """
     weights = np.exp(logwt - logz)
     weights = weights / weights.sum()
-    labels = split_modes(samples, samples_u, weights, kinds_cube, rng)
+    if logl is not None and cube_loglike is not None:
+        labels = pathdip_modes(samples_u, logl, weights, kinds_cube, cube_loglike, rng)
+    else:
+        labels = split_modes(samples, samples_u, weights, kinds_cube, rng)
 
     pars_pol = np.zeros_like(samples)
     pars_pol[:, order_cube] = samples
@@ -1606,6 +1863,26 @@ def dynesty_modes(samples, samples_u, logwt, logz, idx_pol, order_cube, kinds_cu
             continue
         modes.append(mode_summary(pars_pol[sel], w, float(logz + np.log(w.sum())), kinds_pol, rng))
     return modes
+
+
+def dynesty_loglike(model, spectral_pars, idx_pol, order_cube, wl, y, y_errs, chan=None):
+    """ln L of the sampled parameters (physical values in cube order, see
+    cube_order), the others fixed at `spectral_pars`: the likelihood
+    dynesty_fit() samples, also what pathdip_modes() re-evaluates when a run
+    is reloaded."""
+    ndim_full = len(MODELS[model].params)
+    norm_const = float(log_norm_const(y_errs))
+
+    def loglike(x):
+        m_pars = [0.0] * ndim_full
+        for i, local_i in enumerate(order_cube):
+            m_pars[idx_pol[local_i]] = x[i]
+        for i, v in spectral_pars.items():
+            m_pars[i] = v
+        wres = weighted_residuals(m_pars, wl, y, y_errs, model, chan)
+        ll = -0.5 * float(np.sum(wres ** 2)) - norm_const
+        return ll if np.isfinite(ll) else -np.inf
+    return loglike
 
 
 def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
@@ -1648,8 +1925,9 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                   this does not control.
 
     Unlike MultiNest, dynesty does not separate modes itself: they are
-    rebuilt afterwards by clustering the weighted samples (dynesty_modes),
-    with each cluster's evidence taken as its share of the global ln Z.
+    rebuilt afterwards from every sampled point by where ln L dips between
+    them (pathdip_modes, via dynesty_modes), with each cluster's evidence
+    taken as its share of the global ln Z.
 
     `progress_callback(n_samples, logZ, logZerr)`, if given, is called
     roughly every quarter second from dynesty's own progress hook.
@@ -1661,7 +1939,6 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     import dynesty  # lazy import: keeps fitting.py importable without dynesty installed
 
     spec = MODELS[model]
-    ndim_full = len(spec.params)
     idx_pol = pol_idx(spec)
     kinds_pol = [spec.params[i].kind for i in idx_pol]
     ndim = len(idx_pol)
@@ -1674,23 +1951,11 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     order_cube = cube_order(kinds_pol)
     kinds_cube = [kinds_pol[i] for i in order_cube]
-    norm_const = float(log_norm_const(y_errs))
 
     def prior_transform(cube):
         return np.array([cube_to_value(kinds_cube[i], cube[i], kind_bounds) for i in range(ndim)])
 
-    def loglike(x):
-        pol_vals = [None] * ndim
-        for i, local_i in enumerate(order_cube):
-            pol_vals[local_i] = x[i]
-        m_pars = [0.0] * ndim_full
-        for i, v in zip(idx_pol, pol_vals):
-            m_pars[i] = v
-        for i, v in spectral_pars.items():
-            m_pars[i] = v
-        wres = weighted_residuals(m_pars, wl, y, y_errs, model, chan)
-        ll = -0.5 * float(np.sum(wres ** 2)) - norm_const
-        return ll if np.isfinite(ll) else -np.inf
+    loglike = dynesty_loglike(model, spectral_pars, idx_pol, order_cube, wl, y, y_errs, chan)
 
     last_emit = [0.0]
 
@@ -1725,10 +1990,11 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     os.makedirs(os.path.dirname(outputfiles_basename), exist_ok=True)
     np.savez(outputfiles_basename + DYNESTY_SAMPLES_FILE,
              samples=res.samples, samples_u=res.samples_u, logwt=res.logwt, logl=res.logl,
-             logz=global_logz, logzerr=global_logz_err)
+             logz=global_logz, logzerr=global_logz_err, kind_bounds=json.dumps(kind_bounds))
 
     modes = dynesty_modes(res.samples, res.samples_u, res.logwt, global_logz, idx_pol, order_cube,
-                          kinds_cube, kinds_pol, np.random.default_rng(42))
+                          kinds_cube, kinds_pol, np.random.default_rng(42), logl=res.logl,
+                          cube_loglike=cube_loglike_from_bounds(loglike, kinds_cube, kind_bounds))
     best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
                            global_logz, global_logz_err, 2 * len(wl), chan)
@@ -1757,8 +2023,17 @@ def load_previous_dynesty_run(wl, q, q_err, u, u_err, model, spectral_pars, outp
     saved = np.load(path)
     global_logz, global_logz_err = float(saved['logz']), float(saved['logzerr'])
 
+    # ln L for pathdip_modes' midpoint/segment checks, with the same data and
+    # fixed values the run was sampled with. Runs saved before the prior
+    # bounds were stored map cube -> physical by interpolating their samples.
+    loglike = dynesty_loglike(model, spectral_pars, idx_pol, order_cube, wl, y, y_errs, chan)
+    if 'kind_bounds' in saved.files:
+        cube_loglike = cube_loglike_from_bounds(loglike, kinds_cube, json.loads(str(saved['kind_bounds'])))
+    else:
+        cube_loglike = cube_loglike_from_samples(loglike, saved['samples'], saved['samples_u'])
     modes = dynesty_modes(saved['samples'], saved['samples_u'], saved['logwt'], global_logz, idx_pol,
-                          order_cube, kinds_cube, kinds_pol, np.random.default_rng(42), param_scale=param_scale)
+                          order_cube, kinds_cube, kinds_pol, np.random.default_rng(42), param_scale=param_scale,
+                          logl=saved['logl'] if 'logl' in saved.files else None, cube_loglike=cube_loglike)
     best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
                                                 degenerate_pair=degenerate_pair, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,

@@ -377,9 +377,11 @@ SAMPLING_P_DEFAULT = (0.0, 30.0)     # %
 # The log extents are per kind: phi's reaches down to |phi| = 10^-2 rad/m^2 so
 # a Faraday depth near 0 isn't pushed away from it by the gap |phi| < 10^lo
 # that the log prior leaves (sign drawn separately, so a posterior straddling
-# phi = 0 jumps across that gap).
+# phi = 0 jumps across that gap). sigma_phi's reaches down to 10^-2 too:
+# at POSSUM-like wavelengths (lambda^2 ~ 0.1 m^2) a floor of 1 rad/m^2 would
+# already depolarize a Faraday-thin component by a few per cent and bias p.
 SAMPLING_LINEAR_RANGE = (-5e6, 5e6)
-SAMPLING_LOG_RANGES = {'phi': (-2.0, 6.7), 'dphi': (0.0, 6.7)}
+SAMPLING_LOG_RANGES = {'phi': (-2.0, 6.7), 'dphi': (-2.0, 6.7)}
 
 
 class SamplingBoundsRow(QWidget):
@@ -1335,18 +1337,21 @@ class SamplingMixin:
         self.apply_bw_prior_limits()
 
     def apply_bw_prior_limits(self):
-        """bwpredict-style prior limits: when the loaded data's channel
-        widths are known (a CSV bandwidth column under Preferences > Fitting
-        > Auto, or a Standard bandwidth), set the phi and sigma_phi rows'
-        upper bounds to fitting.bw_depol_phi50 -- the Faraday depth at which
-        the most depolarized channel keeps only half its polarized signal.
-        Re-run whenever the data, the model (rebuild_sampling_bounds, via
-        on_sampling_log_toggled), the log/linear mode or the bandwidth
-        setting change; otherwise (no known widths) a row it had limited
-        goes back to its default extent."""
+        """bwpredict-style prior limits: whenever fits average over channels
+        (Preferences > Fitting > Auto or Standard; see fit_channel_widths),
+        set the phi and sigma_phi rows' upper bounds to
+        fitting.bw_depol_phi50 -- the Faraday depth at which the most
+        depolarized channel keeps only half its polarized signal. Auto
+        without a bandwidth column uses its channel-separation widths here
+        too: beyond phi50 the data carry little signal, and an uncapped
+        prior would make the channel averaging need thousands of nodes per
+        channel (fitting.bw_nodes_needed). Re-run whenever the data, the
+        model (rebuild_sampling_bounds, via on_sampling_log_toggled), the
+        log/linear mode or the bandwidth setting change; otherwise (Off, or
+        no widths) a row it had limited goes back to its default extent."""
         rows = getattr(self, 'sampling_bounds_rows', {})
         label = getattr(self, 'sampling_bw_label', None)
-        widths = self.bw_limit_widths()
+        widths = self.fit_channel_widths()
         if widths is None:
             if self.bw_limits_applied:
                 for kind in ('phi', 'dphi'):
@@ -1363,7 +1368,8 @@ class SamplingMixin:
         self.bw_limits_applied = True
         if label is not None:
             source = ('Standard bandwidth' if self.bw_mode == 'standard'
-                      else "the data's bandwidth column")
+                      else "the data's bandwidth column" if self.data_chan_width is not None
+                      else 'channel width taken as the channel separation')
             label.setText(f'φ, σ_φ ≤ {phi50:.3g} rad/m²: 50% bandwidth depolarization of the '
                           f'most depolarized channel ({source}).')
             label.setToolTip("Set automatically from Preferences > Fitting > Bandwidth depolarization.\n"
