@@ -1039,6 +1039,8 @@ class ModelPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
         self.ax_x.set_ylim(*(x_ylim if x_ylim and x_ylim[1] > x_ylim[0] else (x_lo, x_hi)))
         self.line_p.set_visible(self.show_main)
         self.line_x.set_visible(self.show_main)
+        for ln in self.sample_lines_p + self.sample_lines_x:
+            ln.set_visible(self.show_main)
         if self._ref_dirty:
             self.draw_reference()
             self._ref_dirty = False
@@ -1454,6 +1456,8 @@ class StokesPlot(BlitDragMixin, CenterMixin, ResizeFastMixin, FigureCanvas):
                    self.line_U1, self.line_Q2, self.line_U2, self.line_Q3, self.line_U3, self.line_QU):
             if ln is not None:
                 ln.set_visible(self.show_main)
+        for ln in self.sample_lines_I + self.sample_lines_Q + self.sample_lines_U + self.sample_lines_QU:
+            ln.set_visible(self.show_main)
 
         if self._ref_dirty:
             self.draw_reference()

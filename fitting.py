@@ -1280,7 +1280,7 @@ def multinest_ins_modes(outputfiles_basename, logz, idx_pol, order_cube, kinds_c
 
 def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                    outputfiles_basename, n_live_points=400,
-                   sampling_efficiency=0.2, evidence_tolerance=0.5,
+                   sampling_efficiency=0.4, evidence_tolerance=0.5,
                    progress_callback=None, n_iter_before_update=100, chan=None,
                    importance_nested_sampling=False):
     """Fit `model` to fractional Stokes q=Q/I, u=U/I data via MultiNest

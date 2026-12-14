@@ -381,7 +381,17 @@ SAMPLING_P_DEFAULT = (0.0, 30.0)     # %
 # at POSSUM-like wavelengths (lambda^2 ~ 0.1 m^2) a floor of 1 rad/m^2 would
 # already depolarize a Faraday-thin component by a few per cent and bias p.
 SAMPLING_LINEAR_RANGE = (-5e6, 5e6)
+# sigma_phi is a dispersion, so never negative: its linear range starts where
+# its log one does.
+SAMPLING_DPHI_MIN = 1e-2  # rad/m^2
 SAMPLING_LOG_RANGES = {'phi': (-2.0, 6.7), 'dphi': (-2.0, 6.7)}
+
+
+def sampling_linear_range(kind):
+    """Default linear-mode (lo, hi) [rad/m^2] of a 'phi' or 'dphi' row."""
+    if kind == 'dphi':
+        return SAMPLING_DPHI_MIN, SAMPLING_LINEAR_RANGE[1]
+    return SAMPLING_LINEAR_RANGE
 
 
 class SamplingBoundsRow(QWidget):
@@ -436,6 +446,13 @@ class SamplingBoundsRow(QWidget):
         bottom = QHBoxLayout()
         bottom.addSpacing(30)  # align under the slider, past name_label's width
 
+        # "10^" before the lower-bound box in log-uniform mode, where the boxes
+        # hold exponents. Its width is reserved on every row so boxes line up.
+        self.exp_label = QLabel()
+        self.exp_label.setFixedWidth(self.exp_label.fontMetrics().horizontalAdvance('10^ '))
+        self.exp_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bottom.addWidget(self.exp_label)
+
         self.lo_edit = ValueLineEdit()
         self.lo_edit.setFixedWidth(70)
         self.lo_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -450,6 +467,7 @@ class SamplingBoundsRow(QWidget):
 
         self.unit_label = QLabel(unit)
         self.unit_label.setFixedWidth(self.unit_label.fontMetrics().horizontalAdvance(WIDEST_UNIT))
+        bottom.addSpacing(8)
         bottom.addWidget(self.unit_label)
 
         bottom.addStretch(1)
@@ -499,6 +517,7 @@ class SamplingBoundsRow(QWidget):
         if not self.log_capable or is_log == self.log_flag:
             return
         self.log_flag = is_log
+        self.exp_label.setText('10^' if is_log else '')
         lo, hi = self.extent_now
         self.set_values(lo, hi)
         self.boundsChanged.emit()
@@ -516,14 +535,18 @@ class SamplingBoundsRow(QWidget):
             self.set_values(min(self.values()[0], hi), hi)
         else:
             m = max(self.linear_extent[1], value)
-            self.linear_extent = (-m, m)
-            self.set_values(-value if self.kind == 'phi' else 0.0, value)
+            if self.kind == 'phi':
+                self.linear_extent = (-m, m)
+                self.set_values(-value, value)
+            else:
+                self.linear_extent = (SAMPLING_DPHI_MIN, m)
+                self.set_values(SAMPLING_DPHI_MIN, value)
         self.boundsChanged.emit()
 
     def reset_extent(self):
         """Back to the default extents, spanning the whole of the current
         mode's (undoes set_upper_bound)."""
-        self.linear_extent = SAMPLING_LINEAR_RANGE
+        self.linear_extent = sampling_linear_range(self.kind)
         self.log_extent = SAMPLING_LOG_RANGES[self.kind]
         self.set_values(*self.extent_now)
         self.boundsChanged.emit()
@@ -712,6 +735,30 @@ def _scale_and_labels(kinds_pol, labels, sel):
     return scales, plot_labels, phi_exps
 
 
+def winner_and_other_families(best_pars, errs, info):
+    """Every surviving mode family of a sampling result as same-shaped dicts,
+    the winner first, then info['other_families'] (evidence-descending)."""
+    pol_idx = info['pol_idx']
+    winner = dict(
+        pars=[best_pars[i] for i in pol_idx],
+        errs=np.array([[errs[i][0] for i in pol_idx], [errs[i][1] for i in pol_idx]]),
+        samples=info['winner_samples'], evidence_share=info['evidence_share'],
+        chi2=info['winner_chi2'], lnZ=info['winner_lnZ'], evidence_lnZ=info['winner_evidence_lnZ'])
+    return [winner] + info['other_families']
+
+
+def family_colors(families, selected_idx=0):
+    """Color of each family, in the Corner plot and in its Comparison-tab
+    curve: blue for the selected one, FAMILY_PALETTE for the others in
+    evidence-share-descending order."""
+    others = sorted((k for k in range(len(families)) if k != selected_idx),
+                    key=lambda k: -families[k]['evidence_share'])
+    colors = ['b'] * len(families)
+    for rank, k in enumerate(others):
+        colors[k] = FAMILY_PALETTE[rank % len(FAMILY_PALETTE)]
+    return colors
+
+
 def _draw_family_layer(fig, families, draw_order, color_by_k, kinds_pol, scales, plot_labels,
                         label_kwargs, max_n_ticks, labelpad):
     """Overlay every non-selected family's own posterior (in `draw_order`,
@@ -859,22 +906,13 @@ def render_corner_figure(kinds_pol, labels, families, dropped, selected_idx, ndi
     # be thrown away regardless of its value.
     labelpad = 0.0
 
-    # Color assignment: the selected family is always blue/opaque; every
-    # other family gets a FAMILY_PALETTE color assigned in evidence-
-    # share-descending order (so, as before selected_idx became
-    # pickable, the highest-evidence non-selected family is always
-    # 'tab:orange', etc. -- this just no longer assumes the winner
-    # (index 0) is always the selected one).
-    non_selected_desc = sorted((k for k in range(len(families)) if k != selected_idx),
-                                key=lambda k: -families[k]['evidence_share'])
-    color_by_k = {selected_idx: 'b'}
-    for rank, k in enumerate(non_selected_desc):
-        color_by_k[k] = FAMILY_PALETTE[rank % len(FAMILY_PALETTE)]
+    color_by_k = family_colors(families, selected_idx)
 
     # Weakest-evidence family drawn first, selected family last, so an
     # overlapping higher-evidence contour is never hidden underneath a
     # lower-evidence one.
-    draw_order = sorted(non_selected_desc, key=lambda k: families[k]['evidence_share'])
+    draw_order = sorted((k for k in range(len(families)) if k != selected_idx),
+                        key=lambda k: families[k]['evidence_share'])
 
     _draw_family_layer(fig, families, draw_order, color_by_k, kinds_pol, scales, plot_labels,
                         label_kwargs, max_n_ticks, labelpad)
@@ -1337,18 +1375,17 @@ class SamplingMixin:
         self.apply_bw_prior_limits()
 
     def apply_bw_prior_limits(self):
-        """bwpredict-style prior limits: whenever fits average over channels
-        (Preferences > Fitting > Auto or Standard; see fit_channel_widths),
-        set the phi and sigma_phi rows' upper bounds to
-        fitting.bw_depol_phi50 -- the Faraday depth at which the most
-        depolarized channel keeps only half its polarized signal. Auto
-        without a bandwidth column uses its channel-separation widths here
-        too: beyond phi50 the data carry little signal, and an uncapped
-        prior would make the channel averaging need thousands of nodes per
-        channel (fitting.bw_nodes_needed). Re-run whenever the data, the
-        model (rebuild_sampling_bounds, via on_sampling_log_toggled), the
-        log/linear mode or the bandwidth setting change; otherwise (Off, or
-        no widths) a row it had limited goes back to its default extent."""
+        """bwpredict-style prior limits: whenever the channel widths are known
+        (Preferences > Fitting > Channel width; see fit_channel_widths),
+        whether or not fits average over them, set the phi and sigma_phi
+        rows' upper bounds to fitting.bw_depol_phi50 -- the Faraday depth at
+        which the most depolarized channel keeps only half its polarized
+        signal: beyond it the data carry little signal, and with averaging
+        on an uncapped prior would need thousands of nodes per channel
+        (fitting.bw_nodes_needed). Re-run whenever the data, the model
+        (rebuild_sampling_bounds, via on_sampling_log_toggled), the
+        log/linear mode or the channel width change; without widths a row
+        it had limited goes back to its default extent."""
         rows = getattr(self, 'sampling_bounds_rows', {})
         label = getattr(self, 'sampling_bw_label', None)
         widths = self.fit_channel_widths()
@@ -1367,12 +1404,12 @@ class SamplingMixin:
                 rows[kind].set_upper_bound(phi50)
         self.bw_limits_applied = True
         if label is not None:
-            source = ('Standard bandwidth' if self.bw_mode == 'standard'
+            source = ('Standard channel width' if self.bw_width_mode == 'standard'
                       else "the data's bandwidth column" if self.data_chan_width is not None
                       else 'channel width taken as the channel separation')
             label.setText(f'φ, σ_φ ≤ {phi50:.3g} rad/m²: 50% bandwidth depolarization of the '
                           f'most depolarized channel ({source}).')
-            label.setToolTip("Set automatically from Preferences > Fitting > Bandwidth depolarization.\n"
+            label.setToolTip("Set automatically from Preferences > Fitting > Channel width.\n"
                              "Changing the data, the model or that setting sets it again.")
             label.show()
 
@@ -1382,7 +1419,7 @@ class SamplingMixin:
                                       (lo * 100, hi * 100), SAMPLING_P_DEFAULT)
         if kind in ('phi', 'dphi'):
             return SamplingBoundsRow(kind, SAMPLING_KIND_LATEX[kind], UNITS[kind],
-                                      SAMPLING_LINEAR_RANGE, SAMPLING_LINEAR_RANGE, log_capable=True)
+                                      sampling_linear_range(kind), sampling_linear_range(kind), log_capable=True)
         # 'scale' -- e.g. s (Tribble), f (partial coverage): no specific
         # default given, so it starts unconstrained across the model's own
         # registered bounds.
@@ -1566,6 +1603,12 @@ class SamplingMixin:
         spectral_pars = {i: best_pars[i] for i in spec.indices('alpha') + spec.indices('eps')}
         self.stash_posterior_samples(model, pol_idx, info['winner_samples'], spectral_pars)
         self.build_corner_tab(model, best_pars, errs, info)
+        # Every solution also goes to the Comparison tab, in its corner-plot
+        # color; the visualizer curve (the winner again) is hidden so it
+        # doesn't cover them.
+        families = winner_and_other_families(best_pars, errs, info)
+        self.append_family_curves(model, info, families, spectral_pars, family_colors(families))
+        self.show_main_check.setChecked(False)
         self.update_plot()
 
     def stash_posterior_samples(self, model, pol_idx, pol_samples, spectral_pars):
@@ -1653,14 +1696,7 @@ class SamplingMixin:
         # 'pars'/'errs' (pol_idx-local, (2,ndim) lo/hi errs)/'samples'/
         # 'evidence_share'/'chi2'/'lnZ'/'evidence_lnZ' shape (see
         # fitting.best_family).
-        winner_errs_pol = np.array([[errs[i][0] for i in pol_idx],
-                                     [errs[i][1] for i in pol_idx]])
-        winner_family = dict(
-            pars=[best_pars[i] for i in pol_idx], errs=winner_errs_pol,
-            samples=info['winner_samples'], evidence_share=info['evidence_share'],
-            chi2=info['winner_chi2'], lnZ=info['winner_lnZ'],
-            evidence_lnZ=info['winner_evidence_lnZ'])
-        families = [winner_family] + info['other_families']
+        families = winner_and_other_families(best_pars, errs, info)
         dropped = info['dropped']
         selected_idx = max(0, min(selected_idx, len(families) - 1))
 
@@ -1842,6 +1878,7 @@ class SamplingMixin:
         for sl, val in zip(self.sliders, full_pars):
             sl.set_value(val)
         self.stash_posterior_samples(model, pol_idx, fam['samples'], spectral_pars)
+        self.recolor_family_curves(info, family_colors(families, k))
 
         self.results_label.setText(
             self.format_mn_stats(info) if k == 0 else self.format_family_stats(k, fam, info))

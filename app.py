@@ -91,7 +91,7 @@ from polvista.widgets import (
     ValueLineEdit, NUMBER_RE, SLIDER_STEPS, UNITS, WIDEST_UNIT, ModelPlot, StokesPlot, RMSynthPlot,
     CURVE_LINESTYLES, WL_UNITS_M, set_suptitle, set_drag_mode, RESIZE_SETTLE_MS,
     PLOT_PREFS, DEFAULT_PLOT_PREFS, COMPARISON_PALETTES, apply_plot_prefs, DragHandle, CurveDropArea, sync_legend_visibility)
-from polvista.sampling import SamplingMixin, warm_up_sampling_imports
+from polvista.sampling import SamplingMixin, warm_up_sampling_imports, winner_and_other_families
 from polvista.measurements import MeasurementsMixin, DEFAULT_BANDS_BY_PRESET
 from polvista.rm_synthesis import compute_faraday_spectrum, phi_axis_half_width, FaradaySpectrumError
 
@@ -771,28 +771,29 @@ BW_DEPOL_TIP = (
     'rotation measure the EVPA turns across that channel, so the averaged\n'
     'polarization is lower than at the channel centre -- by sinc(RM Δλ²) for a\n'
     'single Faraday screen, Δλ² being the channel\'s width in λ².\n\n'
-    'Unless Off, every fit (Fit!, Sampling, Comparison statistics) compares each\n'
-    'data point with the model averaged over its channel, <P·I>/<I> (flat\n'
-    'bandpass), so the fitted parameters describe the source itself.')
-BW_MODE_TIPS = {
+    'On: every fit (Fit!, Sampling, Comparison statistics) compares each data\n'
+    'point with the model averaged over its channel, <P·I>/<I> (flat bandpass),\n'
+    'so the fitted parameters describe the source itself.\n'
+    'Off: the model is evaluated at the channel centres.')
+CHANNEL_WIDTH_TIPS = {
     'auto': ('Channel widths from the loaded CSV\'s bandwidth column (e.g. "Bandwidth [Hz]").\n'
              'Without one, every channel/SPW is assumed as wide as the separation between\n'
-             'the first two -- right for contiguous channels, not for spectral windows with\n'
-             'gaps between them.'),
-    'standard': 'The same bandwidth (MHz) for every channel/SPW of the loaded data.',
-    'off': 'No channel averaging: the model is evaluated at the channel centres.',
+             'the two lowest frequencies -- right for contiguous channels, not for spectral\n'
+             'windows with gaps between them.'),
+    'standard': ('The same width (MHz) for every channel/SPW of the loaded data. Defaults to\n'
+                 'the Auto value (its mean over a bandwidth column); empty the box to restore it.'),
 }
 BW_LIMITS_TIP = (
-    'Unless Off, the Sampling tab\'s φ and σ_φ upper bounds are set to\n'
-    'φ₅₀ = √3/δλ² (Auto without a bandwidth column: from the channel separation):\n'
-    'the Faraday depth at which the\n'
-    'most depolarized channel (the widest in λ²) has lost half its polarized signal\n'
-    '(Brentjens & de Bruyn 2005, eq. 15; RM-Tools\' default φ_max).')
+    'Whether bandwidth depolarization is On or Off, the channel width sets the\n'
+    'Sampling tab\'s φ and σ_φ upper bounds to φ₅₀ = √3/δλ²: the Faraday depth at\n'
+    'which the most depolarized channel (the widest in λ²) has lost half its\n'
+    'polarized signal (Brentjens & de Bruyn 2005, eq. 15; RM-Tools\' default φ_max).')
 
 
 class FittingPreferencesDialog(QDialog):
     """Preferences > Fitting: which nested sampler the Sampling tab runs, and
-    how fits treat bandwidth depolarization (MainWindow.bw_mode)."""
+    whether fits model bandwidth depolarization, and the channel width
+    (MainWindow.bw_on, bw_width_mode, bw_standard_mhz)."""
 
     def __init__(self, main):
         super().__init__(main)
@@ -819,27 +820,41 @@ class FittingPreferencesDialog(QDialog):
         layout.addWidget(sampler_box)
 
         bw_box = QGroupBox('Bandwidth depolarization')
-        bw_box.setToolTip(BW_DEPOL_TIP + '\n\n' + BW_LIMITS_TIP)
+        bw_box.setToolTip(BW_DEPOL_TIP)
         bw_row = QHBoxLayout(bw_box)
         self.bw_group = QButtonGroup(self)
         self.bw_buttons = {}
-        self.bw_spin = QDoubleSpinBox()
-        self.bw_spin.setRange(0.001, 1e6)
-        self.bw_spin.setDecimals(3)
-        self.bw_spin.setSuffix(' MHz')
-        self.bw_spin.setToolTip(BW_MODE_TIPS['standard'])
-        self.bw_spin.valueChanged.connect(self.main.set_bw_standard_mhz)
-        for mode, text in (('auto', 'Auto'), ('standard', 'Standard'), ('off', 'Off')):
+        for on, text in ((True, 'On'), (False, 'Off')):
             button = QRadioButton(text)
-            button.setToolTip(BW_MODE_TIPS[mode])
-            button.toggled.connect(lambda on, m=mode: on and self.main.set_bw_mode(m))
+            button.toggled.connect(lambda checked, v=on: checked and self.main.set_bw_on(v))
             self.bw_group.addButton(button)
             bw_row.addWidget(button)
-            if mode == 'standard':
-                bw_row.addWidget(self.bw_spin)
-            self.bw_buttons[mode] = button
+            self.bw_buttons[on] = button
         bw_row.addStretch(1)
         layout.addWidget(bw_box)
+
+        width_box = QGroupBox('Channel width')
+        width_box.setToolTip(BW_LIMITS_TIP)
+        width_row = QHBoxLayout(width_box)
+        self.width_group = QButtonGroup(self)
+        self.width_buttons = {}
+        for mode, text in (('auto', 'Auto'), ('standard', 'Standard')):
+            button = QRadioButton(text)
+            button.setToolTip(CHANNEL_WIDTH_TIPS[mode])
+            button.toggled.connect(lambda checked, m=mode: checked and self.main.set_bw_width_mode(m))
+            self.width_group.addButton(button)
+            width_row.addWidget(button)
+            self.width_buttons[mode] = button
+        self.width_edit = ValueLineEdit()
+        self.width_edit.setFixedWidth(90)
+        self.width_edit.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.width_edit.setToolTip(CHANNEL_WIDTH_TIPS['standard'])
+        self.width_edit.editingFinished.connect(self.on_width_edited)
+        width_row.addWidget(self.width_edit)
+        width_row.addSpacing(6)
+        width_row.addWidget(QLabel('MHz'))
+        width_row.addStretch(1)
+        layout.addWidget(width_box)
 
         ok_button = QPushButton('Ok')
         ok_button.setDefault(True)
@@ -859,13 +874,32 @@ class FittingPreferencesDialog(QDialog):
         self.backend_buttons[self.main.sampling_backend].setChecked(True)
         for button in self.backend_buttons.values():
             button.blockSignals(False)
-        for widget in (*self.bw_buttons.values(), self.bw_spin):
-            widget.blockSignals(True)
-        self.bw_buttons[self.main.bw_mode].setChecked(True)
-        self.bw_spin.setValue(self.main.bw_standard_mhz)
-        self.bw_spin.setEnabled(self.main.bw_mode == 'standard')
-        for widget in (*self.bw_buttons.values(), self.bw_spin):
-            widget.blockSignals(False)
+        radios = (*self.bw_buttons.values(), *self.width_buttons.values())
+        for button in radios:
+            button.blockSignals(True)
+        self.bw_buttons[self.main.bw_on].setChecked(True)
+        self.width_buttons[self.main.bw_width_mode].setChecked(True)
+        for button in radios:
+            button.blockSignals(False)
+        mhz = self.main.standard_width_mhz()
+        self.width_edit.setText('' if mhz is None else f'{mhz:.6g}')  # also clears isModified
+        self.width_edit.setPlaceholderText('no data' if mhz is None else '')
+        self.width_edit.setEnabled(self.main.bw_width_mode == 'standard')
+
+    def on_width_edited(self):
+        # Only a typed value overrides the Auto default: editingFinished also
+        # fires when the box merely loses focus.
+        if not self.width_edit.isModified():
+            return
+        text = self.width_edit.text().strip()
+        if not text:
+            self.main.set_bw_standard_mhz(None)
+            return
+        match = NUMBER_RE.fullmatch(text)
+        if match is None or not float(text) > 0:
+            self.refresh()
+            return
+        self.main.set_bw_standard_mhz(float(text))
 
 
 class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
@@ -887,12 +921,15 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self.fit_data = None  # (wl, q, q_err, u, u_err, freq, I) from the Load Data... button, or None
         self.data_nu_min = None  # [MHz] loaded data's own nu_min, set by Fitting -- see run_fit
         self.data_chan_width = None  # [Hz] per point, from the loaded CSV's bandwidth column, or None
-        # Preferences > Fitting > Bandwidth depolarization: 'auto' (CSV
-        # bandwidth column, else the first two channels' separation),
-        # 'standard' (bw_standard_mhz for every channel) or 'off' -- see
-        # fit_channel_widths.
-        self.bw_mode = 'auto'
-        self.bw_standard_mhz = 1875.0  # one ALMA spectral window
+        # Preferences > Fitting: whether fits average the model over each
+        # channel, and where the channel widths come from -- 'auto' (CSV
+        # bandwidth column, else the two lowest frequencies' separation) or
+        # 'standard' (bw_standard_mhz for every channel; None: the Auto
+        # value). The widths bound the Sampling tab's phi/sigma_phi priors
+        # either way -- see fit_channel_widths.
+        self.bw_on = False
+        self.bw_width_mode = 'auto'
+        self.bw_standard_mhz = None
         self.bw_limits_applied = False  # Sampling-tab phi/dphi bounds set by apply_bw_prior_limits
 
         # Which source the RM-synth tab's currently plotted Faraday
@@ -2095,14 +2132,14 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self.append_curve(func, spec, pars, get_spectral_state(), self.n_free_params(spec),
                           self.curve_name_edit.text().strip() or self.suggested_curve_name())
 
-    def append_curve(self, func, spec, pars, spectral, n_free, name, **extra):
+    def append_curve(self, func, spec, pars, spectral, n_free, name, color=None, **extra):
         """Add a curve. Its fit statistics are computed straight away whenever
         data is loaded -- now, and again on each later Load data (see
         reset_curve_stats)."""
         curve = dict(
             id=self._next_curve_id, func=func, n_components=spec.n_components, pars=list(pars),
             spectral=spectral, n_free=n_free, stats=None, name=name,
-            color=self.next_curve_color(), linestyle=PLOT_PREFS['curve_style'], linewidth=PLOT_PREFS['curve_width'],
+            color=mcolors.to_hex(color or self.next_curve_color()), linestyle=PLOT_PREFS['curve_style'], linewidth=PLOT_PREFS['curve_width'],
             rev=0,  # bumped when the curve's own data changes (see widgets._curve_data_key)
             **extra)
         if self.fit_data is not None:
@@ -2122,23 +2159,33 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         self._set_sampling_busy(False)
         self.cs_worker = None
         spec = MODELS[model]
-        pol_idx = info['pol_idx']
-        winner_errs_pol = np.array([[errs[i][0] for i in pol_idx], [errs[i][1] for i in pol_idx]])
-        winner = dict(
-            pars=[best_pars[i] for i in pol_idx], errs=winner_errs_pol,
-            samples=info['winner_samples'], evidence_share=info['evidence_share'],
-            chi2=info['winner_chi2'], lnZ=info['winner_lnZ'], evidence_lnZ=info['winner_evidence_lnZ'])
+        winner, *others = winner_and_other_families(best_pars, errs, info)
         spectral_pars = {i: best_pars[i] for i in spec.indices('alpha') + spec.indices('eps')}
-        families = [winner] + [f for f in info['other_families'] if f['evidence_share'] >= self.MIN_FAMILY_MASS_PCT]
+        families = [winner] + [f for f in others if f['evidence_share'] >= self.MIN_FAMILY_MASS_PCT]
+        self.append_family_curves(model, info, families, spectral_pars)
+
+    def append_family_curves(self, model, info, families, spectral_pars, colors=None):
+        """Add one samples curve per entry of `families` (winner first), in
+        `colors`, or in the Comparison palette if None."""
+        spec = MODELS[model]
         spectral = get_spectral_state()
-        for fam in families:
+        for k, fam in enumerate(families):
             extra = dict(
-                func=model, family=fam, pol_idx=pol_idx, spectral_pars=spectral_pars,
-                n_samples=PLOT_PREFS['curve_samples'])
-            pars, extra['sample_pars'] = self._family_pars_and_samples(extra)
-            extra.pop('func')
+                family=fam, pol_idx=info['pol_idx'], spectral_pars=spectral_pars,
+                n_samples=PLOT_PREFS['curve_samples'], result=info, family_index=k)
+            pars, extra['sample_pars'] = self._family_pars_and_samples(dict(extra, func=model))
             self.append_curve(model, spec, pars, spectral, info['n_free'],
-                              self.suggested_curve_name(spec), **extra)
+                              self.suggested_curve_name(spec),
+                              color=None if colors is None else colors[k], **extra)
+
+    def recolor_family_curves(self, result, colors):
+        """Follow the Corner tab's Solution picker: give the curves added from
+        `result` the colors their families now have in the corner plot."""
+        for c in self.curves:
+            if c.get('result') is result:
+                c['color'] = mcolors.to_hex(colors[c['family_index']])
+        self.rebuild_comparison_rows()
+        self.request_update_plot()
 
     def _family_pars_and_samples(self, curve):
         """(full-length mean parameters, (n_samples, n_params) draws) for a
@@ -2222,44 +2269,70 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         if getattr(self, 'fitting_prefs_dialog', None) is not None:
             self.fitting_prefs_dialog.refresh()
 
-    def set_bw_mode(self, mode):
-        """Preferences > Fitting's Bandwidth depolarization choice ('auto',
-        'standard' or 'off'). Re-evaluates the Comparison tab's statistics
-        and the Sampling tab's phi/dphi bounds under the new setting."""
-        self.bw_mode = mode
+    def set_bw_on(self, on):
+        """Preferences > Fitting's Bandwidth depolarization On/Off."""
+        self.bw_on = bool(on)
+        self.on_bw_setting_changed()
+
+    def set_bw_width_mode(self, mode):
+        """Preferences > Fitting's Channel width choice ('auto' or 'standard')."""
+        self.bw_width_mode = mode
         self.on_bw_setting_changed()
 
     def set_bw_standard_mhz(self, mhz):
-        self.bw_standard_mhz = float(mhz)
-        if self.bw_mode == 'standard':
-            self.on_bw_setting_changed()
+        """The typed Standard channel width, or None for the Auto value."""
+        self.bw_standard_mhz = None if mhz is None else float(mhz)
+        self.on_bw_setting_changed()
 
     def on_bw_setting_changed(self):
-        if getattr(self, 'fitting_prefs_dialog', None) is not None:
-            self.fitting_prefs_dialog.refresh()
+        """Re-evaluates the Preferences dialog, the Comparison tab's statistics
+        and the Sampling tab's phi/dphi bounds under the new settings."""
+        self.refresh_fitting_preferences()
         if self.fit_data is not None:
             self.reset_curve_stats()
         self.apply_bw_prior_limits()
 
-    def fit_channel_widths(self):
-        """Channel widths [Hz] of the loaded data's points under the current
-        Bandwidth depolarization setting, or None for no channel averaging."""
-        if self.fit_data is None or self.bw_mode == 'off':
+    def refresh_fitting_preferences(self):
+        if getattr(self, 'fitting_prefs_dialog', None) is not None:
+            self.fitting_prefs_dialog.refresh()
+
+    def auto_channel_widths(self):
+        """Channel widths [Hz] of the loaded data's points: its bandwidth
+        column, else the separation of the two lowest frequencies. None
+        without data (or with a single point and no column)."""
+        if self.fit_data is None:
             return None
-        freq = self.fit_data[5]
-        if self.bw_mode == 'standard':
-            return np.full(len(freq), self.bw_standard_mhz * 1e6)
         if self.data_chan_width is not None:
             return self.data_chan_width
+        freq = self.fit_data[5]
         if len(freq) < 2:
             return None
         return np.full(len(freq), abs(freq[1] - freq[0]))  # freq is sorted
+
+    def standard_width_mhz(self):
+        """The Standard channel width [MHz]: the typed value, else the mean
+        Auto width. None if there is neither."""
+        if self.bw_standard_mhz is not None:
+            return self.bw_standard_mhz
+        widths = self.auto_channel_widths()
+        return None if widths is None else float(np.mean(widths)) / 1e6
+
+    def fit_channel_widths(self):
+        """Channel widths [Hz] of the loaded data's points under the current
+        Channel width setting (whether or not fits average over them), or
+        None if unknown."""
+        if self.fit_data is None:
+            return None
+        if self.bw_width_mode == 'auto':
+            return self.auto_channel_widths()
+        mhz = self.standard_width_mhz()
+        return None if mhz is None else np.full(len(self.fit_data[5]), mhz * 1e6)
 
     def fit_channels(self, phi_max=None):
         """ChannelAverage for the loaded data (fitting.ChannelAverage: model
         each point averaged over its own channel), accurate for |phi| up to
         `phi_max` [rad/m^2], or None to fit at the channel centres."""
-        widths = self.fit_channel_widths()
+        widths = self.fit_channel_widths() if self.bw_on else None
         if widths is None:
             return None
         return channel_average(self.fit_data[0], widths, phi_max)
@@ -2797,6 +2870,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         had_data = self.fit_data is not None
         self.fit_data = None
         self.data_chan_width = None
+        self.refresh_fitting_preferences()
         self.apply_bw_prior_limits()
         if had_data:  # repeated clicks with nothing loaded shouldn't rebuild (flicker) the Comparison rows
             self.reset_curve_stats()
@@ -3321,6 +3395,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         wl, q, q_err, u, u_err = fractional_qu(freq, I, Q, U, I_err, Q_err, U_err)
         self.fit_data = (wl, q, q_err, u, u_err, freq, I)
         self.data_chan_width = chan_width
+        self.refresh_fitting_preferences()
         self.reset_curve_stats()
         self.apply_bw_prior_limits()
         self.fit_button.setEnabled(True)
