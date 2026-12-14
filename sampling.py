@@ -1132,7 +1132,7 @@ class SamplingMixin:
         self.sampling_efficiency.setRange(0.01, 1)
         self.sampling_efficiency.setDecimals(2)
         self.sampling_efficiency.setSingleStep(0.01)
-        self.sampling_efficiency.setValue(0.2)
+        self.sampling_efficiency.setValue(0.4)
         self.sampling_efficiency.setToolTip(eff_tip)
         eff_row.addWidget(self.sampling_efficiency)
         mn_layout.addLayout(eff_row)
@@ -1150,7 +1150,7 @@ class SamplingMixin:
         self.sampling_evidence_tol.setRange(0.01, 1)
         self.sampling_evidence_tol.setDecimals(2)
         self.sampling_evidence_tol.setSingleStep(0.01)
-        self.sampling_evidence_tol.setValue(0.5)
+        self.sampling_evidence_tol.setValue(0.3)
         self.sampling_evidence_tol.setToolTip(tol_tip)
         tol_row.addWidget(self.sampling_evidence_tol)
         mn_layout.addLayout(tol_row)
@@ -1185,7 +1185,7 @@ class SamplingMixin:
 
         self.sampling_nlive_batch = QSpinBox()
         self.sampling_nlive_batch.setRange(10, 100000)
-        self.sampling_nlive_batch.setValue(MODELS[self.model_combo.currentData()].n_live_points)
+        self.sampling_nlive_batch.setValue(MODELS[self.model_combo.currentData()].n_live_points // 3)
         option_row('Live points per batch:',
                    'Live points in each follow-up batch. Batches add samples\n'
                    'where the posterior or the evidence needs them most. More\n'
@@ -1320,8 +1320,9 @@ class SamplingMixin:
 
         spec = MODELS[self.model_combo.currentData()]
         lo_bounds, hi_bounds = spec.bounds
-        for box in (self.sampling_n_live, self.sampling_nlive_init, self.sampling_nlive_batch):
+        for box in (self.sampling_n_live, self.sampling_nlive_init):
             box.setValue(spec.n_live_points)
+        self.sampling_nlive_batch.setValue(spec.n_live_points // 3)
 
         self.sampling_bounds_layout.takeAt(self.sampling_bounds_layout.count() - 1)
 

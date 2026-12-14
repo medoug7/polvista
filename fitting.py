@@ -1042,7 +1042,7 @@ def filter_fd_lines(fd_num, block_substrings, hold_substrings=()):
 
 
 def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
-                  idx_pol, order_cube, threshold=2.0, prob=0.68, degenerate_pair=None, param_scale=None,
+                  idx_pol, order_cube, threshold=3.0, prob=0.68, degenerate_pair=None, param_scale=None,
                   chan=None):
     """Identify the raw-MultiNest-mode family for `model`'s already-
     completed run at `outputfiles_basename` (matching multinest_fit()'s
@@ -1121,7 +1121,7 @@ def best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars,
 
 
 def best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
-                           threshold=2.0, prob=0.68, degenerate_pair=None, chan=None):
+                           threshold=3.0, prob=0.68, degenerate_pair=None, chan=None):
     """The sampler-independent half of best_family(): group already-built
     raw `modes` (mode_summary() dicts, pol_idx-local column order, each with
     its own local log-evidence under 'logz') into families, pool each
@@ -1280,7 +1280,7 @@ def multinest_ins_modes(outputfiles_basename, logz, idx_pol, order_cube, kinds_c
 
 def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                    outputfiles_basename, n_live_points=400,
-                   sampling_efficiency=0.4, evidence_tolerance=0.5,
+                   sampling_efficiency=0.4, evidence_tolerance=0.3,
                    progress_callback=None, n_iter_before_update=100, chan=None,
                    importance_nested_sampling=False):
     """Fit `model` to fractional Stokes q=Q/I, u=U/I data via MultiNest
@@ -1308,8 +1308,8 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     clamped to 0).
 
     `sampling_efficiency` is MultiNest's own target acceptance efficiency
-    (0-1) for its ellipsoidal sampling -- lower values (~0.2-0.3, the
-    default here) are recommended for a reliable Bayesian evidence
+    (0-1) for its ellipsoidal sampling -- lower values (~0.2-0.3) are
+    recommended for a reliable Bayesian evidence
     estimate, higher values (up to ~0.8) trade that off for speed and are
     better suited to parameter estimation alone.
 
@@ -1584,9 +1584,10 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
 
 # Sampling-tab defaults (dynesty's own, except `pfrac` -- 0.7 here rather than
 # dynesty's 0.8 -- and `dlogz`, which here is looser than dynesty's 0.01). The
-# live-point numbers aren't here: they default per model to the same
-# ModelSpec.n_live_points preset MultiNest uses.
-DYNESTY_DEFAULTS = dict(pfrac=0.7, dlogz=0.2)
+# live-point numbers aren't here: the initial number defaults per model to the
+# same ModelSpec.n_live_points preset MultiNest uses, the per-batch number to a
+# third of it.
+DYNESTY_DEFAULTS = dict(pfrac=0.7, dlogz=0.15)
 
 # File dynesty_fit() writes alongside its own run (basename + this) so Load
 # samples can re-cluster the run later without re-sampling -- the counterpart
@@ -1902,7 +1903,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     the unit cube and may not converge in any practical time.
 
     `slices` is the number of slice steps per new point; None (default):
-    10 + ndim. dynesty's own 3 + ndim gives too-correlated points here: the
+    25 + ndim. dynesty's own 3 + ndim gives too-correlated points here: the
     posteriors come out right but ln Z scatters by several times its reported
     error between runs, with a tail to low values (polvista_test/consistency).
 
@@ -1914,7 +1915,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
                   ModelSpec.n_live_points, as for MultiNest.
     `nlive_batch` live points of each later batch, added where the weight
                   function says posterior/evidence information is highest.
-                  None (default): the model's own ModelSpec.n_live_points.
+                  None (default): a third of `nlive_init`.
     `pfrac`       0-1 weight that function gives posterior accuracy (1 = all
                   samples go to the parameter posteriors, 0 = all to the
                   evidence).
@@ -1943,7 +1944,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     kinds_pol = [spec.params[i].kind for i in idx_pol]
     ndim = len(idx_pol)
     nlive_init = spec.n_live_points if nlive_init is None else nlive_init
-    nlive_batch = spec.n_live_points if nlive_batch is None else nlive_batch
+    nlive_batch = nlive_init // 3 if nlive_batch is None else nlive_batch
 
     y = np.asarray(q) + 1j * np.asarray(u)
     y_errs = np.asarray(q_err) + 1j * np.asarray(u_err)
@@ -1977,7 +1978,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
 
     sampler = dynesty.DynamicNestedSampler(
         loglike, prior_transform, ndim, nlive=nlive_init, sample='rslice',
-        slices=10 + ndim if slices is None else slices,
+        slices=25 + ndim if slices is None else slices,
         periodic=periodic_dims(kinds_cube) or None,
         rstate=np.random.default_rng(seed))
     sampler.run_nested(

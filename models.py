@@ -564,19 +564,12 @@ class ModelSpec:
     bounds: tuple                   # (lower_list, upper_list)
     n_components: int = 1
     equation: str = ''              # mathtext for the complex polarization P(lambda)
-    # Suggested MultiNest live-point count for the Sampling tab (see
-    # sampling.SamplingMixin.build_sampling_tab/rebuild_sampling_bounds) --
-    # more params (and especially the 2nd mode a two-component model's own
-    # exchange symmetry introduces, see fitting.DEGENERATE_PAIR_MODELS) need
-    # more live points to resolve the posterior reliably. Values mirror
-    # ~/Downloads/pipe/qu_fit.py's own per-model ModelSpec.n_live_points
-    # (its reference implementation this app's own QU-fitting/MultiNest
-    # pipeline was distilled from -- see fitting.py's module docstring),
-    # for whichever of its models this one matches; partial2 has no
-    # counterpart there (qu_fit.py has no internal-screen-with-partial-
-    # coverage model) so it just reuses partial's own value -- same
-    # single-component, 5-param, partial-coverage structure, only an
-    # internal rather than external screen.
+    # Suggested live-point count for the Sampling tab (see
+    # sampling.SamplingMixin.build_sampling_tab/rebuild_sampling_bounds):
+    # MultiNest's n_live, and dynesty's initial number, with a third of it per
+    # batch. More params (and especially the extra modes a multi-component
+    # model's exchange symmetry introduces) need more live points to resolve
+    # the posterior reliably.
     n_live_points: int = 1000
     # True excludes this model from the Model dropdown at startup (see
     # app.MainWindow._build_ui) -- still a full MODELS/MODELS_BY_NAME
@@ -713,7 +706,7 @@ register(field_gradient,
             Param('dphi', r'$\sigma_{\phi}$', 'dphi', 'Faraday depth dispersion across the covering part of the internal screen; drives depolarization at long wavelengths.'),] + spectral_param_single(),
     bounds=([0, -np.pi / 2, -5e6, -5e6, 0] + SPECTRAL_BOUNDS_LO_SINGLE,
             [0.7, np.pi / 2, 5e6, 5e6, 5e6] + SPECTRAL_BOUNDS_HI_SINGLE),
-    n_components=1, n_live_points=1000,  # no qu_fit.py counterpart -- reuses partial's own value (see ModelSpec.n_live_points)
+    n_components=1, n_live_points=700,
     equation=r'$P(\lambda)=p_0\,\frac{\sin(\Delta_\phi\,\lambda^2)}{\Delta_\phi\,\lambda^2}\,e^{-2\sigma_\phi^2\lambda^4}e^{\,2i(\chi_0+\phi\lambda^2)}$')
 
 
@@ -726,7 +719,7 @@ register(intern_slab,
             Param('dphi', r'$\sigma_{\phi}$', 'dphi', 'Faraday depth dispersion across the internal, emission-mixed screen; drives depolarization at long wavelengths.')] + spectral_param_single(),
     bounds=([0.0, -np.pi / 2, -5e6, 0] + SPECTRAL_BOUNDS_LO_SINGLE,
             [0.7, np.pi / 2, 5e6, 5e6] + SPECTRAL_BOUNDS_HI_SINGLE),
-    n_components=1, n_live_points=1000,
+    n_components=1, n_live_points=800,
     equation=r'$P(\lambda)=p_0\,e^{2i\chi_0}\,\left[\frac{1-e^{-\left(2\sigma_\phi^2\lambda^4-2i\phi\lambda^2\right)}}{2\sigma_\phi^2\lambda^4-2i\phi\lambda^2}\right]$')
 
 register(intern_sphere,
@@ -737,7 +730,7 @@ register(intern_sphere,
             Param('dphi', r'$\sigma_{\phi}$', 'dphi', 'Faraday depth dispersion across the full diameter of the internal, emission-mixed spherical screen; drives depolarization at long wavelengths.')] + spectral_param_single(),
     bounds=([0.0, -np.pi / 2, -5e6, 0] + SPECTRAL_BOUNDS_LO_SINGLE,
             [0.7, np.pi / 2, 5e6, 5e6] + SPECTRAL_BOUNDS_HI_SINGLE),
-    n_components=1, n_live_points=1000,
+    n_components=1, n_live_points=800,
     equation=r'$P(\lambda)=p_0\,e^{2i\chi_0}\,\frac{3\left[(S+1)e^{-S}+S^2/2-1\right]}{S^3},\;S=2\sigma_\phi^2\lambda^4-2i\phi\lambda^2$')
 
 # Legacy name for intern_slab, so saved models/sidecars naming 'intern' still load.
@@ -789,7 +782,7 @@ _COMP_LATEX = {'p_0': r'p_{k}', 'X_0': r'\chi_{k}', 'phi': r'\phi_{k}', 'dphi': 
                'D_phi': r'\Delta_{\phi,k}'}
 
 COMPOSITE_PREFIX = {'class': 'class', 'weight': 'weight'}
-COMPOSITE_LIVE_POINTS = {2: 2500, 3: 4000}
+COMPOSITE_LIVE_POINTS = {2: 1500, 3: 2500}
 _COMPOSITES = {}
 
 
