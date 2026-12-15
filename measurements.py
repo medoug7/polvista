@@ -8,6 +8,7 @@ sampling.SamplingMixin is -- see that module's docstring for why.
 """
 import colorsys
 import csv
+import html
 
 import numpy as np
 from PyQt5.QtCore import Qt, pyqtSignal, QPoint, QPointF, QRegularExpression, QTimer
@@ -262,8 +263,8 @@ def propagate_pol_errors(I, Q, U, I_err, Q_err, U_err):
 STANDARD_ALMA_LABEL = 'Standard ALMA (0.75 - 3.7 mm / 80 - 350 GHz)'
 
 # ── Real receiver bands, by facility ────────────────────────────────────
-# (center_ghz, bw_ghz, n_spw) triples sourced from each observatory's own
-# published receiver frequency ranges -- centers are the geometric mean of
+# (center_ghz, bw_ghz, n_spw, name) tuples sourced from each observatory's own
+# published receiver frequency ranges and band names -- centers are the geometric mean of
 # each band's own range (except ALMA 3/6/7, which reuse the Standard ALMA
 # preset's literature-standard polarization tuning frequencies so that
 # entry and the fuller ALMA list below agree); bandwidths are a realistic
@@ -273,28 +274,28 @@ STANDARD_ALMA_LABEL = 'Standard ALMA (0.75 - 3.7 mm / 80 - 350 GHz)'
 # split into n_spw=4 the same way every other band here is).
 #
 # ALMA -- all 10 receiver bands, https://www.almaobservatory.org/en/about-alma/how-alma-works/technologies/receivers/
-ALMA_BAND1 = (43.0, 8.0, 4)      # Band 1:  35-50 GHz
-ALMA_BAND2 = (78.0, 8.0, 4)      # Band 2:  67-90 GHz
-ALMA_BAND3 = (93.3, 14.0, 4)     # Band 3:  84-116 GHz
-ALMA_BAND4 = (145.0, 8.0, 4)     # Band 4:  125-163 GHz
-ALMA_BAND5 = (185.0, 8.0, 4)     # Band 5:  163-211 GHz
-ALMA_BAND6 = (220.3, 16.0, 4)    # Band 6:  211-275 GHz
-ALMA_BAND7 = (342.6, 14.0, 4)    # Band 7:  275-373 GHz
-ALMA_BAND8 = (440.0, 8.0, 4)     # Band 8:  385-500 GHz
-ALMA_BAND9 = (650.0, 8.0, 4)     # Band 9:  602-720 GHz
-ALMA_BAND10 = (870.0, 8.0, 4)    # Band 10: 787-950 GHz
+ALMA_BAND1 = (43.0, 8.0, 4, 'ALMA Band 1')      # Band 1:  35-50 GHz
+ALMA_BAND2 = (78.0, 8.0, 4, 'ALMA Band 2')      # Band 2:  67-90 GHz
+ALMA_BAND3 = (93.3, 14.0, 4, 'ALMA Band 3')     # Band 3:  84-116 GHz
+ALMA_BAND4 = (145.0, 8.0, 4, 'ALMA Band 4')     # Band 4:  125-163 GHz
+ALMA_BAND5 = (185.0, 8.0, 4, 'ALMA Band 5')     # Band 5:  163-211 GHz
+ALMA_BAND6 = (220.3, 16.0, 4, 'ALMA Band 6')    # Band 6:  211-275 GHz
+ALMA_BAND7 = (342.6, 14.0, 4, 'ALMA Band 7')    # Band 7:  275-373 GHz
+ALMA_BAND8 = (440.0, 8.0, 4, 'ALMA Band 8')     # Band 8:  385-500 GHz
+ALMA_BAND9 = (650.0, 8.0, 4, 'ALMA Band 9')     # Band 9:  602-720 GHz
+ALMA_BAND10 = (870.0, 8.0, 4, 'ALMA Band 10')    # Band 10: 787-950 GHz
 ALMA_ALL_BANDS = [ALMA_BAND1, ALMA_BAND2, ALMA_BAND3, ALMA_BAND4, ALMA_BAND5,
                     ALMA_BAND6, ALMA_BAND7, ALMA_BAND8, ALMA_BAND9, ALMA_BAND10]
 
 # VLA -- L through Q band, https://science.nrao.edu/facilities/vla/docs/manuals/propvla/frequency-bands-and-samplers
-VLA_L = (1.4, 0.6, 50)       # L band:  1-2 GHz
-VLA_S = (2.8, 1.2, 50)       # S band:  2-4 GHz
-VLA_C = (5.7, 2.0, 50)       # C band:  4-8 GHz
-VLA_X = (9.8, 2.0, 50)       # X band:  8-12 GHz
-VLA_KU = (14.7, 2.0, 50)     # Ku band: 12-18 GHz
-VLA_K = (21.8, 2.0, 50)      # K band:  18-26.5 GHz
-VLA_KA = (32.5, 2.0, 50)     # Ka band: 26.5-40 GHz
-VLA_Q = (44.7, 2.0, 50)      # Q band:  40-50 GHz
+VLA_L = (1.4, 0.6, 50, 'VLA L band')       # L band:  1-2 GHz
+VLA_S = (2.8, 1.2, 50, 'VLA S band')       # S band:  2-4 GHz
+VLA_C = (5.7, 2.0, 50, 'VLA C band')       # C band:  4-8 GHz
+VLA_X = (9.8, 2.0, 50, 'VLA X band')       # X band:  8-12 GHz
+VLA_KU = (14.7, 2.0, 50, 'VLA Ku band')     # Ku band: 12-18 GHz
+VLA_K = (21.8, 2.0, 50, 'VLA K band')      # K band:  18-26.5 GHz
+VLA_KA = (32.5, 2.0, 50, 'VLA Ka band')     # Ka band: 26.5-40 GHz
+VLA_Q = (44.7, 2.0, 50, 'VLA Q band')      # Q band:  40-50 GHz
 VLA_LOW_BANDS = [VLA_L, VLA_S, VLA_C, VLA_X]
 VLA_HIGH_BANDS = [VLA_K, VLA_KA, VLA_Q]
 VLA_ALL_BANDS = [VLA_L, VLA_S, VLA_C, VLA_X, VLA_KU, VLA_K, VLA_KA, VLA_Q]
@@ -305,14 +306,14 @@ VLA_ALL_BANDS = [VLA_L, VLA_S, VLA_C, VLA_X, VLA_KU, VLA_K, VLA_KA, VLA_Q]
 # midpoints (center +/- bw/2 = band edges), with edges nudged a few MHz to
 # keep center and bw at the Bands box's 2 decimals. S band spans all five
 # 875 MHz sub-bands (S0-S4) of its 1750-3500 MHz receiver.
-MEERKAT_UHF = (0.76, 0.42, 14)   # UHF band: 544-1088 MHz -> 550-970 MHz
-MEERKAT_L = (1.34, 0.74, 20)     # L band:   856-1712 MHz -> 970-1710 MHz
-MEERKAT_S = (2.62, 1.74, 20)     # S band:   1750-3500 MHz -> 1750-3490 MHz
+MEERKAT_UHF = (0.76, 0.42, 14, 'MeerKAT UHF band')   # UHF band: 544-1088 MHz -> 550-970 MHz
+MEERKAT_L = (1.34, 0.74, 20, 'MeerKAT L band')     # L band:   856-1712 MHz -> 970-1710 MHz
+MEERKAT_S = (2.62, 1.74, 20, 'MeerKAT S band')     # S band:   1750-3500 MHz -> 1750-3490 MHz
 MEERKAT_ALL_BANDS = [MEERKAT_UHF, MEERKAT_L, MEERKAT_S]
 
 # LOFAR -- LBA and HBA band, https://www.aanda.org/articles/aa/full_html/2013/08/aa20873-12/aa20873-12.html
-LOFAR_LBA = (0.05, 0.08, 50)   # 10 - 90 MHz
-LOFAR_HBA = (0.18, 0.12, 50)     # 120 - 240 MHz
+LOFAR_LBA = (0.05, 0.08, 50, 'LOFAR LBA')   # 10 - 90 MHz
+LOFAR_HBA = (0.18, 0.12, 50, 'LOFAR HBA')     # 120 - 240 MHz
 LOFAR_ALL_BANDS = [LOFAR_LBA, LOFAR_HBA]
 
 # SKA -- all six SKA-Mid bands (Bands 3 and 4 are future deployments,
@@ -324,15 +325,15 @@ LOFAR_ALL_BANDS = [LOFAR_LBA, LOFAR_HBA]
 # with edges nudged a few MHz to keep center and bw at the Bands box's 2
 # decimals. Band 5b uses its 2 x 2.5 GHz available bandwidth, centered in
 # its 8.3-15.4 GHz range.
-SKA_MID_B1 = (0.67, 0.64, 14)     # Band 1:  350-1050 MHz -> 350-990 MHz
-SKA_MID_B2 = (1.35, 0.72, 14)     # Band 2:  950-1760 MHz -> 990-1710 MHz
-SKA_MID_B3 = (2.32, 1.22, 14)     # Band 3:  1650-3050 MHz -> 1710-2930 MHz
-SKA_MID_B4 = (3.91, 1.96, 14)     # Band 4:  2800-5180 MHz -> 2930-4890 MHz
-SKA_MID_B5A = (6.69, 3.60, 25)    # Band 5a: 4600-8500 MHz -> 4890-8490 MHz
-SKA_MID_B5B = (11.85, 5.00, 25)   # Band 5b: 8300-15400 MHz -> 9350-14350 MHz
+SKA_MID_B1 = (0.67, 0.64, 14, 'SKA-Mid Band 1')     # Band 1:  350-1050 MHz -> 350-990 MHz
+SKA_MID_B2 = (1.35, 0.72, 14, 'SKA-Mid Band 2')     # Band 2:  950-1760 MHz -> 990-1710 MHz
+SKA_MID_B3 = (2.32, 1.22, 14, 'SKA-Mid Band 3')     # Band 3:  1650-3050 MHz -> 1710-2930 MHz
+SKA_MID_B4 = (3.91, 1.96, 14, 'SKA-Mid Band 4')     # Band 4:  2800-5180 MHz -> 2930-4890 MHz
+SKA_MID_B5A = (6.69, 3.60, 25, 'SKA-Mid Band 5a')    # Band 5a: 4600-8500 MHz -> 4890-8490 MHz
+SKA_MID_B5B = (11.85, 5.00, 25, 'SKA-Mid Band 5b')   # Band 5b: 8300-15400 MHz -> 9350-14350 MHz
 SKA_MID_ALL_BANDS = [SKA_MID_B1, SKA_MID_B2, SKA_MID_B3, SKA_MID_B4,
                      SKA_MID_B5A, SKA_MID_B5B]
-SKA_LOW = (0.20, 0.30, 50)       # 50-350 MHz
+SKA_LOW = (0.20, 0.30, 50, 'SKA-Low')       # 50-350 MHz
 SKA_LOW_ALL_BANDS = [SKA_LOW]
 
 # SPHERE/IRDIS's 4 broadband filters offered for dual-polarization imaging
@@ -340,20 +341,20 @@ SKA_LOW_ALL_BANDS = [SKA_LOW]
 # bandwidth: Y 1043/140, J 1245/240, H 1625/290, Ks 2182/300 nm); center/bw
 # follow the same nu_min/nu_max geometric-mean/difference convention as
 # SDSS_G below, taking each band's wavelength edges as lambda_c +/- bw/2.
-IRDIS_Y = (288082.4, 38756.2, 1)    # Y band: 973-1113 nm / 269-308 THz
-IRDIS_J = (241923.5, 46854.0, 1)    # J band: 1125-1365 nm / 220-266 THz
-IRDIS_H = (185226.5, 33188.2, 1)    # H band: 1480-1770 nm / 169-203 THz
-IRDIS_KS = (137719.2, 18979.7, 1)   # Ks band: 2032-2332 nm / 129-148 THz
+IRDIS_Y = (288082.4, 38756.2, 1, 'IRDIS BB_Y')    # Y band: 973-1113 nm / 269-308 THz
+IRDIS_J = (241923.5, 46854.0, 1, 'IRDIS BB_J')    # J band: 1125-1365 nm / 220-266 THz
+IRDIS_H = (185226.5, 33188.2, 1, 'IRDIS BB_H')    # H band: 1480-1770 nm / 169-203 THz
+IRDIS_KS = (137719.2, 18979.7, 1, 'IRDIS BB_Ks')   # Ks band: 2032-2332 nm / 129-148 THz
 IRDIS_ALL_BANDS = [IRDIS_Y, IRDIS_J, IRDIS_H, IRDIS_KS]
 
 # SDSS-like optical filters (g, r, i, z) -- SPARC4's own 4 simultaneous
 # channels, per its instrument papers -- using the same round-number
 # Fukugita et al. 1996 band edges as app.WAVELENGTH_PRESETS; center is
 # the geometric mean of each band's own nu_min/nu_max, bw = nu_max - nu_min.
-SDSS_G = (639200.0, 204400.0, 1)   # g band: 400-550 nm / 545-749 THz
-SDSS_R = (483200.0, 116800.0, 1)   # r band: 550-700 nm / 428-545 THz
-SDSS_I = (388700.0, 75600.0, 1)    # i band: 700-850 nm / 353-428 THz
-SDSS_Z = (325200.0, 52900.0, 1)    # z band: 850-1000 nm / 300-353 THz
+SDSS_G = (639200.0, 204400.0, 1, 'SPARC4 g band')   # g band: 400-550 nm / 545-749 THz
+SDSS_R = (483200.0, 116800.0, 1, 'SPARC4 r band')   # r band: 550-700 nm / 428-545 THz
+SDSS_I = (388700.0, 75600.0, 1, 'SPARC4 i band')    # i band: 700-850 nm / 353-428 THz
+SDSS_Z = (325200.0, 52900.0, 1, 'SPARC4 z band')    # z band: 850-1000 nm / 300-353 THz
 SDSS_ALL_BANDS = [SDSS_G, SDSS_R, SDSS_I, SDSS_Z]
 
 # SOFIA/HAWC+'s far-IR bands, per Harper et al. 2018 (center_um, bw_um):
@@ -362,10 +363,10 @@ SDSS_ALL_BANDS = [SDSS_G, SDSS_R, SDSS_I, SDSS_Z]
 # app.WAVELENGTH_PRESETS). center/bw here follow the same nu_min/nu_max
 # geometric-mean/difference convention as SDSS_G etc. above, converting
 # each band's own (symmetric-in-wavelength) filter edges to frequency.
-HAWC_A = (5675.6, 934.8, 4)     # Band A: 53 um (48.65-57.35 um)
-HAWC_C = (3383.9, 649.3, 4)     # Band C: 89 um (80.5-97.5 um)
-HAWC_D = (1958.7, 435.1, 4)     # Band D: 154 um (137-171 um)
-HAWC_E = (1408.4, 291.1, 4)     # Band E: 214 um (192-236 um)
+HAWC_A = (5675.6, 934.8, 4, 'HAWC+ Band A')     # Band A: 53 um (48.65-57.35 um)
+HAWC_C = (3383.9, 649.3, 4, 'HAWC+ Band C')     # Band C: 89 um (80.5-97.5 um)
+HAWC_D = (1958.7, 435.1, 4, 'HAWC+ Band D')     # Band D: 154 um (137-171 um)
+HAWC_E = (1408.4, 291.1, 4, 'HAWC+ Band E')     # Band E: 214 um (192-236 um)
 HAWC_ALL_BANDS = [HAWC_A, HAWC_C, HAWC_D, HAWC_E]
 
 # ALMA Bands 2-10 (67 GHz up), shared by both lists below -- Band 1
@@ -384,7 +385,7 @@ FULL_MHZ_BANDS = LOFAR_ALL_BANDS + MEERKAT_ALL_BANDS
 
 FULL_RADIO_BANDS = FULL_MHZ_BANDS + VLA_ALL_BANDS + ALMA_BANDS_2_10
 
-# Curated (center_ghz, bw_ghz, n_spw) defaults, keyed by the wavelength-
+# Curated (center_ghz, bw_ghz, n_spw, name) defaults, keyed by the wavelength-
 # preset label they belong to -- auto-populated into the Bands box when
 # that preset is chosen from the Visualization tab's dropdown (see
 # MainWindow.apply_wl_preset / MeasurementsMixin.apply_default_bands).
@@ -411,7 +412,7 @@ DEFAULT_BANDS_BY_PRESET = {
 
 
 def default_bands_for_preset(label, lo_mm, hi_mm):
-    """(center_ghz, bw_ghz, n_spw) triples to auto-populate the Bands box
+    """(center_ghz, bw_ghz, n_spw, name) tuples to auto-populate the Bands box
     with for wavelength-range preset `label` (whose own stored range is
     `lo_mm`-`hi_mm` mm) -- the curated list in DEFAULT_BANDS_BY_PRESET if
     one exists, otherwise a single band spanning the preset's own range
@@ -421,7 +422,7 @@ def default_bands_for_preset(label, lo_mm, hi_mm):
     lo_ghz, hi_ghz = C / (hi_mm * 1e-3) / 1e9, C / (lo_mm * 1e-3) / 1e9
     center = float(np.sqrt(lo_ghz * hi_ghz))
     bw = max(0.2 * center, 0.5)
-    return [(center, bw, 4)]
+    return [(center, bw, 4, None)]
 
 
 # Per-band thermal-noise and leakage settings a new band starts with:
@@ -434,22 +435,79 @@ LEAK_TIP = ('Leakage of Stokes I into Q and U, with a random phase ψ₀.\n'
             'x = (ν − ν̄)/Δν runs from −½ to ½ across the band.')
 
 
+class EditableName(QWidget):
+    """A bold name that turns into a text box when clicked. `on_rename(text)`
+    applies the typed text and returns the name to display, which may differ
+    (an empty entry restores the default)."""
+
+    def __init__(self, name, on_rename, parent=None):
+        super().__init__(parent)
+        self._on_rename = on_rename
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        self.label = QLabel()
+        self.label.setTextFormat(Qt.RichText)
+        self.label.setCursor(Qt.PointingHandCursor)
+        self.label.setToolTip('Click to rename this band')
+        self.label.mousePressEvent = lambda event: self._start()
+        self._set_label(name)
+
+        self.edit = QLineEdit()
+        self.edit.setMaxLength(30)
+        self.edit.setFixedWidth(150)
+        self.edit.hide()
+        self.edit.editingFinished.connect(self.commit)
+
+        layout.addWidget(self.label)
+        layout.addWidget(self.edit)
+
+    def _set_label(self, name):
+        self._name = name
+        self.label.setText(f'<b>{html.escape(name)}</b>')
+
+    def _start(self):
+        self.edit.setText(self._name)
+        self.label.hide()
+        self.edit.show()
+        self.edit.selectAll()
+        self.edit.setFocus()
+
+    def commit(self):
+        """Apply the text box's content, if it is open."""
+        if self.edit.isHidden():
+            return
+        self.edit.hide()
+        self._set_label(self._on_rename(self.edit.text().strip()))
+        self.label.show()
+
+
 class BandParamsPopup(QFrame):
     """Small pop-up window holding one band's thermal-noise and leakage
     settings (or, for 'Set all', the values to copy to every band). Closes
     on Esc or a click outside it, committing whatever box was being edited.
     `on_change(params)` is called with the full settings dict every time a
-    value is committed."""
+    value is committed. With `on_rename` (see EditableName), `title` is a
+    band name that can be clicked to change it, followed by `subtitle`."""
 
-    def __init__(self, title, params, on_change, apply_label=None, parent=None):
+    def __init__(self, title, params, on_change, apply_label=None, parent=None,
+                 on_rename=None, subtitle=''):
         super().__init__(parent, Qt.Popup)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setFrameShape(QFrame.StyledPanel)
         self._on_change = on_change
         layout = QVBoxLayout(self)
 
-        title_label = QLabel(f'<b>{title}</b>')
-        layout.addWidget(title_label)
+        self.name_editor = None
+        if on_rename is None:
+            layout.addWidget(QLabel(f'<b>{title}</b>'))
+        else:
+            title_row = QHBoxLayout()
+            self.name_editor = EditableName(title, on_rename)
+            title_row.addWidget(self.name_editor)
+            title_row.addWidget(QLabel(subtitle))
+            title_row.addStretch(1)
+            layout.addLayout(title_row)
 
         self.boxes = dict(
             noise=NumberBox(params['noise'], 0.0, 100.0, decimals=4, width=50),
@@ -525,6 +583,8 @@ class BandParamsPopup(QFrame):
     def hideEvent(self, event):
         # A click outside closes a Qt.Popup without the edited box ever
         # losing focus the usual way -- commit its text here instead.
+        if self.name_editor is not None:
+            self.name_editor.commit()
         for box in self.boxes.values():
             box._commit()
         super().hideEvent(event)
@@ -550,7 +610,7 @@ class BandRow(QWidget):
     removed = pyqtSignal(object)
     params_requested = pyqtSignal(object)
 
-    def __init__(self, center_ghz=93.3, bw_ghz=14.0, n_spw=4, parent=None):
+    def __init__(self, center_ghz=93.3, bw_ghz=14.0, n_spw=4, name=None, parent=None):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -581,6 +641,9 @@ class BandRow(QWidget):
 
         self.n_spw = NumberBox(n_spw, 1, 1000, integer=True, width=34)
         self.n_spw.setToolTip(spw_tip)
+
+        # None: a band with no name of its own, shown as 'Band <position>'.
+        self.default_name = self.name = name
 
         self.params = dict(DEFAULT_BAND_PARAMS)
         self.params_button = QPushButton('...')
@@ -764,8 +827,8 @@ class MeasurementsMixin:
         # apply_default_bands, which re-does this whenever the dropdown
         # selection changes).
         self.band_rows = []
-        for center_ghz, bw_ghz, n_spw in DEFAULT_BANDS_BY_PRESET[STANDARD_ALMA_LABEL]:
-            self.add_band_row(center_ghz, bw_ghz, n_spw)
+        for band in DEFAULT_BANDS_BY_PRESET[STANDARD_ALMA_LABEL]:
+            self.add_band_row(*band)
 
         # Fixed height showing 3.5 band rows: the half row cut off at the
         # bottom signals there is more to scroll to (the remaining rows and
@@ -793,8 +856,8 @@ class MeasurementsMixin:
         return [(c - row.bw.value() / 2, c + row.bw.value() / 2, color)
                 for c, row, color in zip(centers, self.band_rows, colors)]
 
-    def add_band_row(self, center_ghz=93.3, bw_ghz=14.0, n_spw=4):
-        row = BandRow(center_ghz, bw_ghz, n_spw)
+    def add_band_row(self, center_ghz=93.3, bw_ghz=14.0, n_spw=4, name=None):
+        row = BandRow(center_ghz, bw_ghz, n_spw, name)
         row.removed.connect(self.remove_band_row)
         row.params_requested.connect(self.open_band_params)
         row.center.valueChanged.connect(self.on_band_edited)
@@ -814,8 +877,8 @@ class MeasurementsMixin:
             return  # Measurements tab not built yet -- mid app startup
         for row in list(self.band_rows):
             self.remove_band_row(row)
-        for center_ghz, bw_ghz, n_spw in default_bands_for_preset(label, lo_mm, hi_mm):
-            self.add_band_row(center_ghz, bw_ghz, n_spw)
+        for band in default_bands_for_preset(label, lo_mm, hi_mm):
+            self.add_band_row(*band)
 
     def remove_band_row(self, row):
         self.band_rows.remove(row)
@@ -833,11 +896,17 @@ class MeasurementsMixin:
         y = anchor_widget.mapToGlobal(QPoint(0, 0)).y()
         popup.show_at(QPoint(x, y))
 
+    def band_name(self, row):
+        return row.name or f'Band {self.band_rows.index(row) + 1}'
+
     def open_band_params(self, row):
         """'...' on a band row: edit that band's own noise/leakage."""
-        n = self.band_rows.index(row) + 1
-        title = f'Band {n} ({row.center.value():g} GHz)'
-        popup = BandParamsPopup(title, row.params, row.set_params, parent=self)
+        def rename(name):
+            row.name = name or row.default_name
+            return self.band_name(row)
+
+        popup = BandParamsPopup(self.band_name(row), row.params, row.set_params, parent=self,
+                                on_rename=rename, subtitle=f'({row.center.value():g} GHz)')
         self._show_band_params_popup(popup, row)
 
     def open_set_all_params(self):
@@ -1038,7 +1107,9 @@ class MeasurementsMixin:
                 export_rows.append([b + 1, freqs_ghz[i], I_obs[i], I_err[i], Q_obs[i], Q_err[i],
                                      U_obs[i], U_err[i], p_obs[i], p_err[i], evpa_deg[i], evpa_err_deg[i]])
 
-            band_label = f'Band {b + 1} ({row.center.value():.3g} GHz, {n} SPW)'
+            # '$' is escaped so a typed name never starts mathtext.
+            name = self.band_name(row).replace('$', r'\$')
+            band_label = f'{name} ({row.center.value():.3g} GHz, {n} SPW)'
             if n < 2:
                 results_lines.append((color, f'{band_label}\n  need ≥ 2 SPWs to fit a slope'))
                 continue
