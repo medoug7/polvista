@@ -427,11 +427,11 @@ def default_bands_for_preset(label, lo_mm, hi_mm):
 # Per-band thermal-noise and leakage settings a new band starts with:
 # noise and d0 in % of Stokes I, psi1 in degrees -- see
 # BandParamsPopup and generate_measurements.
-DEFAULT_BAND_PARAMS = dict(noise=0.01, d0=0.03, psi1=0.0)
+DEFAULT_BAND_PARAMS = dict(noise=0.1, d0=0.03, psi1=0.0)
 
 NOISE_TIP = 'Random Gaussian noise (1σ) added to Stokes I, Q and U, as a % of Stokes I.'
 LEAK_TIP = ('Leakage of Stokes I into Q and U, with a random phase ψ₀.\n'
-            'x = (ν − ν̄)/(Δν/2) runs from −1 to 1 across the band.')
+            'x = (ν − ν̄)/Δν runs from −½ to ½ across the band.')
 
 
 class BandParamsPopup(QFrame):
@@ -463,6 +463,10 @@ class BandParamsPopup(QFrame):
         self.boxes['noise'].setToolTip(NOISE_TIP)
         noise_row.addWidget(noise_label)
         noise_row.addStretch(1)
+        noise_symbol = QLabel()
+        noise_symbol.setPixmap(latex_pixmap(r'$\eta_\mathrm{th}$'))
+        noise_symbol.setToolTip(NOISE_TIP)
+        noise_row.addWidget(noise_symbol)
         noise_row.addWidget(self.boxes['noise'])
         noise_row.addWidget(QLabel('%'))
         layout.addLayout(noise_row)
@@ -481,7 +485,7 @@ class BandParamsPopup(QFrame):
         d_row = QHBoxLayout()
         leak_fields = (
             (r'$d_0$', 'd0', '%', 'Leakage amplitude at the band center (% of Stokes I).'),
-            (r'$\psi_1$', 'psi1', '°', 'Phase change of D from the band center to its edges.'),
+            (r'$\psi_1$', 'psi1', '°', 'Phase change of D from one band edge to the other.'),
         )
         for i, (symbol, key, unit, tip) in enumerate(leak_fields):
             if i:
@@ -968,9 +972,9 @@ class MeasurementsMixin:
 
             # Residual instrumental leakage of I into Q + iU: one complex
             # D(nu) = d0 * exp(i*(psi0 + psi1*x)) per band, with
-            # x = (nu - nu_c) / (bw/2) in [-1, 1] across the band: a
+            # x = (nu - nu_c) / bw in [-1/2, 1/2] across the band: a
             # constant amplitude d0 whose phase rotates linearly with
-            # frequency by psi1 from the band center to its edges (the
+            # frequency by psi1 from one band edge to the other (the
             # rotation is what biases the band's EVPA/RM slope). D is shared
             # by all the band's SPWs (same receiver), so unlike the thermal
             # noise below it does not average down across SPWs. psi0 is
@@ -981,15 +985,15 @@ class MeasurementsMixin:
             # Each band's own noise/leakage settings (its '...' window).
             noise = row.params['noise'] / 100.0     # fraction of local Stokes I
             d0_amp = row.params['d0'] / 100.0       # leakage amplitude, fraction of I
-            psi1 = np.radians(row.params['psi1'])   # phase change, center -> edge [rad]
+            psi1 = np.radians(row.params['psi1'])   # phase change, edge -> edge [rad]
             psi0 = rng.uniform(0, 2 * np.pi)
-            band_c, band_half = row.center.value(), row.bw.value() / 2
+            band_c, band_width = row.center.value(), row.bw.value()
 
             def stokes_at(f_ghz):
                 """Model I and leaked P = Q + iU + D*I at frequencies f_ghz."""
                 wl = C / (f_ghz * 1e9)  # m
                 I = stokes_I(wl, spec.n_components, pars, nu_min=nu_min)
-                D = d0_amp * np.exp(1j * (psi0 + psi1 * (f_ghz - band_c) / band_half))
+                D = d0_amp * np.exp(1j * (psi0 + psi1 * (f_ghz - band_c) / band_width))
                 return I, (model_fit_pinned(func, wl, pars, wl_pivot) + D) * I
 
             # Bandwidth depolarization on: each SPW is one channel of width

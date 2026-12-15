@@ -276,11 +276,16 @@ def find_error_column(fieldnames, base):
                          f'd{base}', f'sigma_{base}', f'sig{base}', f'{base}_error')
 
 
+# 1-sigma error assumed for a Stokes I, Q or U column the CSV gives no errors
+# for, as a fraction of that channel's Stokes I (0.1%).
+DEFAULT_STOKES_ERR_FRAC = 1e-3
+
+
 def load_vapola_csv(path):
     """Parse a Stokes I/Q/U-vs-frequency CSV into (freq [Hz], I, Q, U,
-    I_err, Q_err, U_err, chan_width [Hz]), sorted by frequency -- error
-    arrays (and chan_width, see find_bandwidth_column) are None where the
-    CSV has no matching column. Raises ValueError on a missing
+    I_err, Q_err, U_err, chan_width [Hz]), sorted by frequency -- each
+    error array the CSV has no column for is DEFAULT_STOKES_ERR_FRAC * |I|;
+    chan_width (see find_bandwidth_column) is None if it has none. Raises ValueError on a missing
     required column or an empty file. Shared by load_data_action and
     sampling.SamplingMixin's own qu_fit.py sample import
     (_load_qu_fit_samples)."""
@@ -305,20 +310,15 @@ def load_vapola_csv(path):
     I = np.array([float(r[i_col]) for r in rows])
     Q = np.array([float(r[q_col]) for r in rows])
     U = np.array([float(r[u_col]) for r in rows])
-    I_err = np.array([float(r[i_err_col]) for r in rows]) if i_err_col else None
-    Q_err = np.array([float(r[q_err_col]) for r in rows]) if q_err_col else None
-    U_err = np.array([float(r[u_err_col]) for r in rows]) if u_err_col else None
+    I_err, Q_err, U_err = (
+        np.array([float(r[col]) for r in rows]) if col else DEFAULT_STOKES_ERR_FRAC * np.abs(I)
+        for col in (i_err_col, q_err_col, u_err_col))
     chan_width = (np.abs([float(r[bw_col]) for r in rows]) * freq_unit_hz_multiplier(bw_col)
                   if bw_col else None)
 
     order = np.argsort(freq)
     freq, I, Q, U = freq[order], I[order], Q[order], U[order]
-    if I_err is not None:
-        I_err = I_err[order]
-    if Q_err is not None:
-        Q_err = Q_err[order]
-    if U_err is not None:
-        U_err = U_err[order]
+    I_err, Q_err, U_err = I_err[order], Q_err[order], U_err[order]
     if chan_width is not None:
         chan_width = chan_width[order]
     return freq, I, Q, U, I_err, Q_err, U_err, chan_width
@@ -328,16 +328,11 @@ def fractional_qu(freq, I, Q, U, I_err, Q_err, U_err):
     """(wl, q, q_err, u, u_err) -- the quantities Fitting compares against
     (see MainWindow.fit_data) -- derived from load_vapola_csv()'s raw
     columns: fractional q=Q/I, u=U/I (per-point I, so unaffected by any
-    separate I0 normalization a caller applies for display). Falls back to
-    uniform weighting only if no error column at all was present."""
+    separate I0 normalization a caller applies for display)."""
     wl = C / freq  # m
     q, u = Q / I, U / I
-    if Q_err is None and U_err is None and I_err is None:
-        return wl, q, 1e-3*np.ones_like(q), u, 1e-3*np.ones_like(u)
 
     def frac_err(val, val_err, denom, denom_err):
-        val_err = val_err if val_err is not None else 0.0
-        denom_err = denom_err if denom_err is not None else 0.0
         return np.sqrt((val_err / denom) ** 2 + (val * denom_err / denom ** 2) ** 2)
     q_err = frac_err(Q, Q_err, I, I_err)
     u_err = frac_err(U, U_err, I, I_err)
@@ -3345,16 +3340,9 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         p_pct = 100 * np.sqrt(r2) / I
         evpa_deg = np.degrees(0.5 * np.arctan2(U, Q))
 
-        p_err_pct = evpa_err_deg = None
-        if Q_err is not None or U_err is not None:
-            qerr2 = Q_err ** 2 if Q_err is not None else 0.0
-            uerr2 = U_err ** 2 if U_err is not None else 0.0
-            sigma_r = np.sqrt(Q ** 2 * qerr2 + U ** 2 * uerr2) / np.sqrt(r2)
-            sigma_p_frac = sigma_r / I
-            if I_err is not None:
-                sigma_p_frac = np.sqrt(sigma_p_frac ** 2 + (np.sqrt(r2) / I ** 2 * I_err) ** 2)
-            p_err_pct = 100 * sigma_p_frac
-            evpa_err_deg = np.degrees(0.5 * np.sqrt(Q ** 2 * uerr2 + U ** 2 * qerr2) / r2)
+        sigma_r = np.sqrt(Q ** 2 * Q_err ** 2 + U ** 2 * U_err ** 2) / np.sqrt(r2)
+        p_err_pct = 100 * np.sqrt((sigma_r / I) ** 2 + (np.sqrt(r2) / I ** 2 * I_err) ** 2)
+        evpa_err_deg = np.degrees(0.5 * np.sqrt(Q ** 2 * U_err ** 2 + U ** 2 * Q_err ** 2) / r2)
 
         # Normalize Stokes I/Q/U to I=1 at the lowest frequency, matching the
         # model curves' own I(nu_min)=1 convention (see stokes_I()). Also
@@ -3367,9 +3355,7 @@ class MainWindow(QMainWindow, SamplingMixin, MeasurementsMixin):
         # own lowest frequency). Reset Parameters (or Clear Data) drops it.
         I0 = I[0]
         I_n, Q_n, U_n = I / I0, Q / I0, U / I0
-        I_err_n = I_err / I0 if I_err is not None else None
-        Q_err_n = Q_err / I0 if Q_err is not None else None
-        U_err_n = U_err / I0 if U_err is not None else None
+        I_err_n, Q_err_n, U_err_n = I_err / I0, Q_err / I0, U_err / I0
         self.data_nu_min = freq.min() / 1e6  # MHz, matches spectral_weights' convention
 
         wl = C / freq  # m
