@@ -486,6 +486,7 @@ def estimate_shape_2comp(freq, I, eps, nu0_1_init, nu0_2_init, alpha_init,
 # MPI/joblib/ProcessPoolExecutor anywhere -- polvista fits one model at a
 # time.
 import json
+import math
 import os
 import sys
 import contextlib
@@ -626,6 +627,40 @@ def exchange_perms(model, spectral_pars, wl, idx_pol, force=False):
         frontier = nxt
     group.discard(identity)
     return [np.array(g) for g in sorted(group)]
+
+
+def ordered_phi_groups(model, spectral_pars, wl, idx_pol, order_cube):
+    """Cube positions of each exchangeable component's Faraday depth, one list
+    (in component order) per exchange_classes() class. The samplers only
+    accept phi_i > phi_{i+1} within each (phi_in_order), so one labeling of
+    every solution is sampled. [] when no components are exchangeable."""
+    kinds = [p.kind for p in MODELS[model].params]
+    cube_pos = {idx_pol[local]: c for c, local in enumerate(order_cube)}
+    groups = []
+    for cls in exchange_classes(model, spectral_pars, wl, idx_pol):
+        blocks = [model.composite['terms'][k][1:] for k in cls]
+        # first phi-kind parameter: the field-gradient screen has a D_phi too
+        phis = [next((i for i in range(o, o + sz) if kinds[i] == 'phi'), None) for o, sz in blocks]
+        if None not in phis:
+            groups.append([cube_pos[i] for i in phis])
+    return groups
+
+
+def phi_in_order(x, groups):
+    """Whether the parameters `x` (physical values, cube order; a row or an
+    (N, ndim) array) obey the ordering of ordered_phi_groups()."""
+    ok = True
+    for g in groups:
+        for a, b in zip(g, g[1:]):
+            ok = ok & (x[..., a] > x[..., b] if isinstance(x, np.ndarray) else x[a] > x[b])
+    return ok
+
+
+def phi_order_lnz(groups):
+    """ln of the factor the ordering cuts the prior volume by (m! per class of
+    m components): what to add to an evidence computed with rejected points
+    counted as zero likelihood over the full prior."""
+    return sum(math.lgamma(len(g) + 1) for g in groups)
 
 
 # Non-winning families below this evidence_share (%) are dropped from
@@ -1145,6 +1180,15 @@ def best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
     id_idx = mode_id_indices(kinds_pol)
     perms = [] if degenerate_pair is False else exchange_perms(model, spectral_pars, wl, idx_pol,
                                                               force=degenerate_pair is True)
+    if perms and degenerate_pair is None:
+        # A run sampled with ordered phi (every sample obeys it) has one
+        # labeling already, and relabeling would break the ordering. Runs
+        # saved before the ordering hold both labelings and are relabeled.
+        order_cube = cube_order(kinds_pol)
+        groups = ordered_phi_groups(model, spectral_pars, wl, idx_pol, order_cube)
+        if groups and all(phi_in_order(m['pars_raw'][m['weight'] > 0][:, order_cube], groups).all()
+                          for m in modes):
+            perms = []
     groups = union_find_merge(modes, threshold, id_idx, kinds_pol, perms)
 
     family_logz = [logsumexp([modes[k]['logz'] for k in g]) for g in groups]
@@ -1324,6 +1368,11 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     point as the channel average of the model -- bandwidth depolarization,
     see ChannelAverage. None evaluates the model at the channel centres.
 
+    Exchangeable components (exchange_classes) are sampled only with
+    phi_1 > phi_2 (> phi_3), and ln Z is for that restricted prior (equal to
+    the unordered one, the likelihood being symmetric) -- see
+    ordered_phi_groups().
+
     `importance_nested_sampling`: report MultiNest's INS evidence instead of
     its vanilla nested-sampling one. The vanilla estimate is biased high
     whenever the likelihood has a plateau -- here, the region of large
@@ -1358,12 +1407,18 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     wrapped = set(periodic_dims(kinds_cube))
     wrapped_params = [1 if i in wrapped else 0 for i in range(ndim)]
 
+    groups = ordered_phi_groups(model, spectral_pars, wl, idx_pol, order_cube)
+
     def prior(cube, ndim_, nparams):
         for i in range(ndim_):
             cube[i] = cube_to_value(kinds_cube[i], cube[i], kind_bounds)
 
     def loglike(cube, ndim_, nparams):
         cube_vals = [cube[i] for i in range(ndim_)]
+        if not phi_in_order(cube_vals, groups):
+            # below MultiNest's logZero: the point is redrawn, and its ln Z is
+            # already that of the prior renormalised over the ordered region
+            return -1e300
         pol_vals = [None] * ndim
         for i, local_i in enumerate(order_cube):
             pol_vals[local_i] = cube_vals[i]
@@ -1411,17 +1466,21 @@ def multinest_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     # work on a run with many samples, all thrown away below.
     stats = analyzer.get_mode_stats()  # 'global evidence' is the INS one on an INS run
 
+    global_logz = stats['global evidence']
     if importance_nested_sampling:
+        # INS, unlike the vanilla estimate, integrates over the full prior
+        lnz_order = phi_order_lnz(groups)
+        global_logz += lnz_order
         with open(outputfiles_basename + MULTINEST_INS_FILE, 'w') as f:
-            json.dump({'kind_bounds': kind_bounds}, f)
-        modes = multinest_ins_modes(outputfiles_basename, stats['global evidence'], idx_pol, order_cube, kinds_cube,
+            json.dump({'kind_bounds': kind_bounds, 'lnz_order': lnz_order}, f)
+        modes = multinest_ins_modes(outputfiles_basename, global_logz, idx_pol, order_cube, kinds_cube,
                                     kinds_pol, kind_bounds, np.random.default_rng(42))
         best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol, chan=chan)
     else:
         best_family_result = best_family(model, outputfiles_basename, wl, y, y_errs, spectral_pars, idx_pol,
                                          order_cube, chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
-                             stats['global evidence'], stats['global evidence error'], 2 * len(wl), chan)
+                             global_logz, stats['global evidence error'], 2 * len(wl), chan)
 
 
 def expand_pars_errs(ndim_full, pol_idx, pol_pars, pol_errs, spectral_pars):
@@ -1559,11 +1618,14 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
     stats = analyzer.get_mode_stats()
 
     ins_path = outputfiles_basename + MULTINEST_INS_FILE
+    global_logz = stats['global evidence']
     if os.path.exists(ins_path):  # INS run: no post_separate.dat, modes rebuilt from the samples
         with open(ins_path) as f:
-            kind_bounds = {k: tuple(v) for k, v in json.load(f)['kind_bounds'].items()}
+            saved = json.load(f)
+        kind_bounds = {k: tuple(v) for k, v in saved['kind_bounds'].items()}
+        global_logz += saved.get('lnz_order', 0.0)  # absent: sampled before phi ordering
         kinds_cube = [kinds_pol[i] for i in order_cube]
-        modes = multinest_ins_modes(outputfiles_basename, stats['global evidence'], idx_pol, order_cube, kinds_cube,
+        modes = multinest_ins_modes(outputfiles_basename, global_logz, idx_pol, order_cube, kinds_cube,
                                     kinds_pol, kind_bounds, np.random.default_rng(42), param_scale=param_scale)
         best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol,
                                                     degenerate_pair=degenerate_pair, chan=chan)
@@ -1572,7 +1634,7 @@ def load_previous_run(wl, q, q_err, u, u_err, model, spectral_pars, outputfiles_
                                          order_cube, degenerate_pair=degenerate_pair, param_scale=param_scale,
                                          chan=chan)
     return assemble_result(spec, idx_pol, spectral_pars, best_family_result,
-                             stats['global evidence'], stats['global evidence error'], 2 * len(wl), chan)
+                             global_logz, stats['global evidence error'], 2 * len(wl), chan)
 
 
 # ── dynesty backend ───────────────────────────────────────────────────────────
@@ -1956,7 +2018,12 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
     def prior_transform(cube):
         return np.array([cube_to_value(kinds_cube[i], cube[i], kind_bounds) for i in range(ndim)])
 
-    loglike = dynesty_loglike(model, spectral_pars, idx_pol, order_cube, wl, y, y_errs, chan)
+    full_loglike = dynesty_loglike(model, spectral_pars, idx_pol, order_cube, wl, y, y_errs, chan)
+    groups = ordered_phi_groups(model, spectral_pars, wl, idx_pol, order_cube)
+    lnz_order = phi_order_lnz(groups)
+
+    def loglike(x):
+        return full_loglike(x) if phi_in_order(x, groups) else -np.inf
 
     last_emit = [0.0]
 
@@ -1972,7 +2039,7 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
             # K = live points); the record carries no error itself. K is the
             # baseline run's, so this is only rough once batches vary it.
             err = float(np.sqrt(max(float(res.h), 0.0) / nlive_init))
-            progress_callback(int(ncall), float(res.logz), err if np.isfinite(err) else 0.0)
+            progress_callback(int(ncall), float(res.logz) + lnz_order, err if np.isfinite(err) else 0.0)
         except Exception:
             pass
 
@@ -1986,14 +2053,17 @@ def dynesty_fit(wl, q, q_err, u, u_err, model, spectral_pars, kind_bounds,
         wt_kwargs={'pfrac': pfrac}, print_progress=True, print_func=print_func)
     res = sampler.results
 
-    global_logz = float(res.logz[-1])
+    # dynesty integrates rejected points as zero likelihood over the full
+    # prior; logwt shifts with ln Z so that exp(logwt - logz) is unchanged.
+    global_logz = float(res.logz[-1]) + lnz_order
+    logwt = res.logwt + lnz_order
     global_logz_err = float(res.logzerr[-1])
     os.makedirs(os.path.dirname(outputfiles_basename), exist_ok=True)
     np.savez(outputfiles_basename + DYNESTY_SAMPLES_FILE,
-             samples=res.samples, samples_u=res.samples_u, logwt=res.logwt, logl=res.logl,
+             samples=res.samples, samples_u=res.samples_u, logwt=logwt, logl=res.logl,
              logz=global_logz, logzerr=global_logz_err, kind_bounds=json.dumps(kind_bounds))
 
-    modes = dynesty_modes(res.samples, res.samples_u, res.logwt, global_logz, idx_pol, order_cube,
+    modes = dynesty_modes(res.samples, res.samples_u, logwt, global_logz, idx_pol, order_cube,
                           kinds_cube, kinds_pol, np.random.default_rng(42), logl=res.logl,
                           cube_loglike=cube_loglike_from_bounds(loglike, kinds_cube, kind_bounds))
     best_family_result = best_family_from_modes(modes, model, wl, y, y_errs, spectral_pars, idx_pol, chan=chan)
